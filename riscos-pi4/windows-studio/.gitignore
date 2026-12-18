@@ -1,0 +1,10 @@
+studio/bin/
+*.exe
+*.obj
+*.pdb
+*.o
+*.bin
+*.ppm
+*.qcow2
+*.zip
+__pycache__/

@@ -1,0 +1,126 @@
+# Building the Windows Pi 4 Studio
+
+The Studio changes are already in this tree. Run from the repository root.
+
+Build in an MSYS2 MinGW64 shell with the project's Windows dependencies, GCC, G++, Python 3.10 or newer, Ninja, pkg-config, GLib, pixman, Capstone, slirp, zlib, Direct3D headers and import libraries. Make the QEMU Meson subprojects available to configure. The local build used dtc, keycodemapdb, berkeley-softfloat-3 and berkeley-testfloat-3. Keep the separate build directory directly below the source root or next to it. Use paths without spaces for the build tree.
+
+In a MinGW64 shell, configure the build as follows.
+
+```bash
+KIT="$PWD/riscos-pi4/windows-studio"
+mkdir build-pi4-studio && cd build-pi4-studio
+../configure --target-list=aarch64-softmmu --enable-plugins \
+  --disable-werror --disable-gtk --disable-sdl --disable-vnc \
+  --disable-docs --disable-guest-agent --enable-capstone \
+  --disable-spice --enable-slirp --enable-dx11 --enable-fdt=internal \
+  --disable-debug-info --disable-tools --disable-user --disable-rust
+```
+
+## Straight build
+
+The source optimisations work without compiler training. A normal Ninja build is supported. For the additional optimisation settings without profiling, run the following from the configured build directory.
+
+```bash
+python "$KIT/studio-optimize.py" plain
+ninja -j2 -f pi-studio-plain.ninja qemu-system-aarch64.exe
+```
+
+## Profile-guided build with link-time optimisation
+
+Use the same compiler, build directory, source, generated headers and paths throughout. The generator derives a second Ninja file from the Windows Meson graph. It selects ARM, TCG, memory and device code for -O3 and applies LTO across the hot execution and device paths. It keeps the target instruction set portable. Paths to the profile directory must be native Windows paths as resolved by MinGW Python.
+
+Set ROM, CMOS and CARD to the matching local Pi 5.31 ROM, prepared CMOS and disposable QCOW2 card with a working backing chain. This setup uses the Pi 4 development ROM layout with CMOS at 0x510000, reversed display order and the HostNet module. Keep the matched runtime DLLs on PATH.
+
+```bash
+python "$KIT/studio-optimize.py" train
+ninja -j2 -f pi-studio-train.ninja qemu-system-aarch64.exe
+python "$KIT/train-studio.py" ./qemu-system-aarch64.exe "$ROM" "$CMOS" "$CARD"
+python "$KIT/studio-optimize.py" lto
+ninja -j2 -f pi-studio-lto.ninja qemu-system-aarch64.exe
+```
+
+The training executable writes coverage data and is slow. Only use the final executable for normal sessions. Training runs a private headless desktop using temporary SD writes and HostFS, and supplies mouse input after 175 seconds. Adjust `--seconds` for local boot speed. To capture the training session, use `--save-frame desktop.ppm` with a new filename. The training workload can change the profile with different ROMs, timing, hardware and SD contents. It does not produce bit-identical builds. The script uses Windows sockets for the guest's HostNet service. Run with a trusted local guest.
+
+A clean profile directory is required when collecting fresh data. Keep previous profiles separate. For an incompatible compiler or changed sources, regenerate the profile or use the plain build. If the compiler lacks LTO support, use `release` in place of `lto` in both commands after training. A later invocation of plain Ninja can replace this executable with the baseline configuration.
+
+## Build and optimisation notes
+
+### CPU paths to inspect
+
+* Ordinary RISC OS integer loops can run with nonzero FPSCR vector length and stride. Compare both live values with the translated block, including nonzero settings. The generated check reads adjacent 32-bit fields together on the little-endian x86-64 host. BLX immediate can change the instruction set even on a direct jump. Keep the live Thumb, conditional execution and FP checks on both paths. The A32 LDM shortcut permits the base in the destination list only without writeback.
+* The fixed-PC A32 SVC path records the normal exception state and uses an unlinked exit. The execution loop handles the pending exception before another interrupt or lookup. This avoids a host stack unwind on each eligible SWI. The conditional SWI loop in `studio-map.s` checks exception return, saved state and flags.
+
+* The launcher selects `raspi4b-4k`, `raspi4b-4k-4g` or `raspi4b-4k-8g`, `cortex-a72,aarch64=off,x-tcg-fixed-pc=on` and `tcg,thread=single`. The opt-in flag is defined in `target/arm/cpu.c`. Compare with the same 4 KiB machine and the flag omitted to isolate fixed-PC changes. The other optimisations remain enabled in that comparison.
+* In `target/arm/tcg/translate.c`, `gen_a32_cached_jump` checks the current jump cache for returns and cross-page branches. A destination must match the virtual PC, execution state, cluster and translation flags. The fallback still handles misses and changes of state. Keep the generated hash consistent with `tb_jmp_cache_hash_bits` in `accel/tcg/tb-hash.h` and the entry layout in `accel/tcg/tb-jmp-cache.h`.
+* `tcg_gen_try_cv_i32` connects the ARM arithmetic paths to the x86-64 backend. Subtraction needs ARM's no-borrow carry convention. The included payload covers signed overflow and unsigned carry boundaries.
+* `accel/tcg/cputlb.c` and `accel/tcg/tb-maint.c` handle address translation and code invalidation. In particular, the direct synchronised flush assumes all vCPUs share one TCG thread. Keep the parallel and instruction-counting guards intact.
+* The register checks in `target/arm/helper.c` work because a zero HCR stays zero, and computing its effective value cannot turn on TPCP. The early HSTR check in `target/arm/tcg/op_helper.c` omits only that trap when no HSTR bit is set. The other permission checks remain active.
+
+## Optional targeted checks
+
+Run the offscreen Direct3D check from the patched source root. It creates a WARP device with no interactive window. Leave DX11_NO_DAMAGE unset.
+
+```bash
+g++ -std=c++17 -I. -O1 "$KIT/studio-draw.cpp" -o cpu-draw.exe \
+  -ld3d11 -ldxgi -ld3dcompiler -lwindowscodecs -lole32 -lshell32 -lz -luuid -lgdi32
+./cpu-draw.exe
+python "$KIT/studio-sanity.py" "$CONTROL" "$CANDIDATE"
+```
+
+Set CONTROL to the previous Windows Pi4-CPU executable and CANDIDATE to the new executable. The ARM payload compares observable register, status, memory and self-modifying code results. It deliberately collides two functions in the same jump-cache slot. Ignore the printed loop rate because the reference and candidate CPU flags differ.
+
+From this directory, using native Windows Python and a MinGW64 shell with LLVM on PATH, optional focused checks are available. The high-memory check requires the same free TEMP disk space as the 8 GB guest. The DMA trace contains rectangle coordinates and pitches. The replay builds a synthetic framebuffer with no user pixels.
+
+```bash
+clang --target=armv7a-none-eabi -c studio-map.s -o studio-map.o
+llvm-objcopy -O binary --only-section=.text studio-map.o studio-map.bin
+python studio-map.py "$(dirname "$CANDIDATE")"
+python studio-highmem.py "$(dirname "$CANDIDATE")"
+python replay-dma.py studio-dma-fixture.txt "$CANDIDATE"
+```
+
+### Memory and execution changes
+
+* The 4 GB and 8 GB boards retain the BCM2838 device aperture. The high 4 GB region is a separate alias above the 32-bit boundary. Where the DTB supports 64-bit addresses, split the upper region into 2 GB entries for single-cell size fields. Firmware still needs its own high-memory support.
+* The Windows file-backed mode requires both RISCOS_PI4_TEMP_RAM=1 and a private memory-backend-ram object with reserve=off. The launcher passes these together. The implementation uses [exclusive file creation](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew), [sparse files](https://learn.microsoft.com/en-us/windows/win32/fileio/sparse-files) and [mapped views](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile).
+* The fixed-PC CPU path keeps a second translation in each jump-cache slot. A conservative per-group filter skips only groups that cannot contain the page. Both the target and preceding page are considered. The owner alone adds bits and resets them when clearing a whole group. Cross-thread removal can only leave redundant bits.
+* The physical page summary marks every 64-byte range overlapping a block. A two-page block covers the whole summary. Only the single-threaded path uses this to skip the exact locked byte bitmap for proven misses. Self-modification, tracing and dirty flags remain active.
+* Cache maintenance checks the live EL2 trap bits when necessary. EL0, fine-grained traps and unrecognised operations keep the normal path. The fast broadcast handles a running single-threaded vCPU inline, with the usual RCU walk and locks.
+* The 2D BCM2835 DMA path maps RAM spans and preserves row order for overlapping rectangles. Its fallback handles non-RAM or unsupported transfers. The DX11 test exercises input transforms, letterboxing and framebuffer damage on an offscreen device.
+
+## Windows launcher, guest module and local control bridge
+
+* With ordinary Windows RAM the DX11 frontend can query changed pages. The monitor backs off for 250 ms on large changes and periodically checks the framebuffer. Full copy and temporary file memory opt out. Input and screen damage share the same proportional viewport.
+
+Use 64-bit Windows PowerShell with .NET Framework 4.8 from this directory. The build uses the framework C# compiler. To rebuild the optional RISC OS module, supply a directory containing clang.exe, llvm-readobj.exe and llvm-objcopy.exe. Omitting -Llvm embeds the supplied byte-identical PiControl,ffa. The script checks the module digest after either route.
+
+```powershell
+.\studio\build.ps1 -Llvm 'C:\Program Files\LLVM\bin'
+```
+
+Keep Pi4.exe and Pi4Control.exe together next to the existing State, Persistent-kit, Pi4-531 and HostFS directories. Put the QEMU executable and matched DLLs and licences inside Pi4-Studio. Keep the original Pi ROMs, SD base and licences. The launcher treats the base image as read-only and keeps writable changes in QCOW2 overlays.
+
+The bridge uses a Windows named pipe with an explicit owner ACL. The client also speaks [MCP over stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports). Only the private QMP transport accesses the host-side vmchannel properties. No debugging socket is opened. The RISC OS module uses callbacks for OS_CLI, claims WrchV temporarily for output and queries the DRAM count with OS_Memory. See the RISC OS PRM on [vectors](https://www.riscos.com/support/developers/prm/softvecs.html), [program environment](https://www.riscos.com/support/developers/prm/progenv.html) and [memory management](https://www.riscos.com/support/developers/prm/memman.html).
+
+The QEMU changes are supplied as patches to the linked upstream tree under the terms of the corresponding files. The kit excludes user ROMs, SD cards, saved sessions, HostFS data, profiling counters and Windows binaries. The included guest module has its assembly source alongside it.
+
+### Private offline test system
+
+The launcher package carries two local QCOW2 templates. Do not substitute a live profile. The ordinary clean template has the PreDesk PiControl module and HostNet startup. The offline template moves the binary out of PreDesk and uses RMEnsure to load PiControl only once without requesting sockets. A second automatic load can interrupt a client command. `Lab.cs` checks the offline digest before boot. Private sessions drive the bridge directly inside the client, without binding a named pipe. An unnamed Windows job object owns the private QEMU process.
+
+To prepare a replacement offline template, use a separate, new directory containing the known clean template in `Persistent-kit`, the matching `Pi4-531` folder, the `Pi4-Studio` runtime and the original base SD at its backing path. From this directory build the helper below. Supply the private directory as `$fixture`. The preparation boot enables host sockets and edits only a copy of the known clean overlay via guest commands. This step is unnecessary if using the supplied offline template.
+
+```powershell
+$csc="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+& $csc /nologo /optimize+ /platform:x64 /codepage:65001 /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /resource:studio\bin\PiControl.bin,PiControl "/out:$fixture\prep.exe" /main:PrepareLab studio\*.cs studio-labprep.cs
+& "$fixture\prep.exe"
+```
+
+Check the guest copy and the printed digest. Time stamps change the checksum on a fresh preparation. Install the verified `Lab.qcow2` under `Persistent-kit\Pi4-Studio-lab.qcow2` in a new installation and set the corresponding digest in `studio\Lab.cs` before rebuilding the launcher. Keep these local overlays and their backing files private.
+
+### Local package notes
+
+* The private Windows kit carries the matching development ROM, its notices and two clean overlays. Keep the separate 2 GiB base card. The launcher supplies its absolute path explicitly and requests a read-only raw backing node. The portable marker selects this layout. The `studio-portable.py` tool accepts only the two original template digests, clears the original backing name and writes the relative name `card.img` in a new copy. Recalculate both the template and portable digests when preparing different templates.
+* The local release uses the compiled code from the last full profile run. The unsigned build embedded the absolute compiler source directory in 2,394 header assertion strings. The guarded `studio-paths.py` packaging step substitutes a same-length project identifier in read-only data and updates the PE checksum. Every other section is checked byte for byte. For a fresh build use GCC's `-ffile-prefix-map` with the absolute source root instead. That one-off script will deliberately refuse a different executable.
+* Run `studio-help.ps1` with PowerShell 7 to build the HTML from `Studio-guide.md`. Run again with `-Portable` for the separate guide. The launcher itself needs neither PowerShell 7 nor Python.
+* `studio-lab-check.py path/to/Pi4Control.exe` opens the private stdio client, checks guest commands, transfers a 256-byte file and looks up a ROM symbol. It leaves the resulting test files under that installation's `State\Labs`. Use an isolated copy. `studio-step.cs` and `studio-link-check.cs` are separate development entry points. Compile either with the framework references from `studio/build.ps1`, the launcher sources and `/main:StepCheck` or `/main:LinkCheck`. The link check writes a new shortcut beside the test executable and leaves existing shortcuts alone.

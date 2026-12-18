@@ -1,0 +1,182 @@
+{
+  "surface": 1,
+  "suite": "MQem",
+  "reply": "JSON envelope: {ok, data | error, elapsed_ms, machine}",
+  "commands": [
+    {
+      "name": "ping",
+      "code": "MQemPing",
+      "help": "Round-trip a command through the surface; the reply is the envelope.",
+      "args": null,
+      "class": "fast"
+    },
+    {
+      "name": "describe",
+      "code": "MQemDesc",
+      "help": "The whole command table as JSON: names, help, arguments, classes.",
+      "args": null,
+      "class": "fast"
+    },
+    {
+      "name": "state",
+      "code": "MQemStat",
+      "help": "Machine counters: run state, uptime, frame gen and count, input and event counters, display mode.",
+      "args": null,
+      "class": "fast"
+    },
+    {
+      "name": "video",
+      "code": "MQemVOpt",
+      "help": "Set video options; omitted keys are unchanged. Reply is as applied.",
+      "args": "scaling int (0 linear, 1 sharp, 2 nearest), scanlines bool, vsync int Hz, waiting int s",
+      "class": "fast"
+    },
+    {
+      "name": "pause",
+      "code": "MQemPaus",
+      "help": "Stop the virtual CPUs; the reply envelope reports the paused state.",
+      "args": null,
+      "class": "bottom"
+    },
+    {
+      "name": "resume",
+      "code": "MQemResu",
+      "help": "Continue the virtual CPUs after a pause.",
+      "args": null,
+      "class": "bottom"
+    },
+    {
+      "name": "reset",
+      "code": "MQemRset",
+      "help": "Reset the machine. Destructive: needs dangerous true.",
+      "args": "dangerous bool",
+      "class": "bottom"
+    },
+    {
+      "name": "poweroff",
+      "code": "MQemPowr",
+      "help": "Power off the way the window close does, disc written back. Destructive: needs dangerous true.",
+      "args": "dangerous bool",
+      "class": "bottom"
+    },
+    {
+      "name": "savevm",
+      "code": "MQemSnSv",
+      "help": "Save an internal snapshot on the machine disc. Overwriting an existing name needs dangerous true.",
+      "args": "name str, overwrite bool, dangerous bool, waiting int s",
+      "class": "bottom"
+    },
+    {
+      "name": "loadvm",
+      "code": "MQemSnLd",
+      "help": "Load an internal snapshot and resume: the Machine menu path, generalised.",
+      "args": "name str, waiting int s",
+      "class": "bottom"
+    },
+    {
+      "name": "listvm",
+      "code": "MQemSnLs",
+      "help": "List the internal snapshots on the machine disc.",
+      "args": null,
+      "class": "bottom"
+    },
+    {
+      "name": "screendump",
+      "code": "MQemDump",
+      "help": "Write the guest framebuffer as PNG into the app support directory: the truth, no decode.",
+      "args": "name str, waiting int s",
+      "class": "bottom"
+    },
+    {
+      "name": "screenshot",
+      "code": "MQemShot",
+      "help": "Write the decoded Metal surface as PNG into the app support directory.",
+      "args": "name str",
+      "class": "fast"
+    },
+    {
+      "name": "key",
+      "code": "MQemKeyD",
+      "help": "One key event: a macOS virtual keycode, down or up.",
+      "args": "keycode int, down bool",
+      "class": "fast"
+    },
+    {
+      "name": "type",
+      "code": "MQemType",
+      "help": "Type ASCII text through the US keymap, paced a character at a time (pace_ms, default 250) so the guest sees typing, not lost keys.",
+      "args": "text str, pace_ms int (50 to 1000), waiting int s",
+      "class": "fast"
+    },
+    {
+      "name": "mouse",
+      "code": "MQemMous",
+      "help": "Move the pointer to guest pixel coordinates on the current screen.",
+      "args": "x int, y int",
+      "class": "fast"
+    },
+    {
+      "name": "click",
+      "code": "MQemClkM",
+      "help": "Press a mouse button (0 left, 1 middle, 2 right); without down, the full click.",
+      "args": "button int, down bool",
+      "class": "fast"
+    },
+    {
+      "name": "wheel",
+      "code": "MQemWhl ",
+      "help": "Scroll notches; positive is away from the user.",
+      "args": "notches int",
+      "class": "fast"
+    },
+    {
+      "name": "hmp",
+      "code": "MQemHmp ",
+      "help": "Run an HMP command line and return its text output: x, xp, info registers, info mtree, qom-list, gpa2hva.",
+      "args": "command str, core int, waiting int s",
+      "class": "bottom"
+    },
+    {
+      "name": "mem",
+      "code": "MQemRdMe",
+      "help": "Read guest memory, physical by default or virtual on a core; the reply is hex.",
+      "args": "address int, length int (1 to 1048576), virtual bool, core int",
+      "class": "fast"
+    },
+    {
+      "name": "regs",
+      "code": "MQemRdRg",
+      "help": "The registers of one core as JSON: r0 to r12, sp, lr, pc, cpsr, mode.",
+      "args": "core int",
+      "class": "fast"
+    },
+    {
+      "name": "pc",
+      "code": "MQemRdPc",
+      "help": "The program counter of one core, under the BQL.",
+      "args": "core int",
+      "class": "fast"
+    },
+    {
+      "name": "disa",
+      "code": "MQemDisa",
+      "help": "Disassemble instructions at an address: the HMP x command underneath.",
+      "args": "address int, count int (1 to 256), core int, waiting int s",
+      "class": "bottom"
+    },
+    {
+      "name": "capture",
+      "code": "MQemCapr",
+      "help": "One coherent observation: pause, PC and registers, screendump, counters, then back to the prior state.",
+      "args": "name str, core int, waiting int s",
+      "class": "bottom"
+    },
+    {
+      "name": "hostnet",
+      "code": "MQemHstN",
+      "help": "The network mode: hostnet (the Mac serves the sockets) or the RISC OS stack. With no on, report; with on, switch and restart the machine.",
+      "args": "on bool, dangerous bool",
+      "class": "fast"
+    }
+  ]
+}

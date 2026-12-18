@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Pi 4 · Performance</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef3f5;color:#183144;font:16px/1.55 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#152a3d;color:white;padding:24px 0}header div,main{max-width:990px;margin:auto;padding:0 24px}header div{display:flex;align-items:center;gap:15px}
+header strong{font-size:25px;letter-spacing:-.7px}header span{color:#97e9d8;border-left:1px solid #597180;padding-left:16px}
+main{margin-top:24px;margin-bottom:50px}section{padding:24px 30px;border:1px solid #dbe4e9;border-radius:12px;background:white;margin-bottom:22px}
+h1,h2,h3{margin:0 0 10px;line-height:1.23;letter-spacing:-.025em}h1{font-size:1.75rem}h2{font-size:1.4rem}h3{font-size:1.1rem}
+p{margin:6px 0 14px;max-width:80ch}small,.dim{font-size:.925rem;color:#496075}code{color:#18524e;overflow-wrap:anywhere;background:#edf5f3;padding:1px 4px}
+#drop{border:2px dashed #90b6bd;background:#f6fbfa;border-radius:10px;padding:18px 20px;margin:15px 0;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+#drop.over{background:#cff6ec;border-color:#00846f}#name{overflow-wrap:anywhere;flex:1;min-width:160px}
+button,select{color:#183144;font:inherit;border:1px solid #b8c9cd;padding:7px 12px;background:#fff;border-radius:6px;cursor:pointer}
+button:hover,select:hover{background:#e8f3f4}button.main{background:#006a62;color:white;border-color:#006a62;font-weight:650;padding:9px 19px}button.main:hover{background:#045952}
+button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #edae31;outline-offset:3px}
+.actions{display:flex;gap:12px 22px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+[hidden]{display:none!important}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:#d6e3e7;border:1px solid #d6e3e7;border-radius:9px;overflow:hidden;margin:18px 0}
+.stats div{padding:14px 16px;background:#f6fafb}.stats b{font-size:1.7rem;letter-spacing:-.04em;color:#075f59;display:block}.stats span{font-size:.87rem}
+.legend{display:flex;gap:20px;flex-wrap:wrap;margin:12px 0;font-size:.89rem}.key:before{content:"";width:13px;height:13px;background:var(--colour);display:inline-block;border-radius:3px;vertical-align:-1px;margin-right:7px}
+#chart{display:block;width:100%;height:auto;margin-top:10px;overflow:visible}#chart text{font:14px "Segoe UI",sans-serif;fill:#41596c}
+summary{cursor:pointer;color:#006a62;font-weight:600}details{margin:15px 0}details p{margin:10px 0}
+.tab{overflow:auto;max-height:310px;margin-top:12px}table{width:100%;border-collapse:collapse;font-size:.91rem;text-align:right}th,td{padding:8px;border-bottom:1px solid #dce5e9;white-space:nowrap}th{position:sticky;top:0;background:#edf4f5}
+th:first-child,td:first-child{text-align:left}#error{color:#91330b}
+.bench{border-top:1px solid #d9e4e9;padding:19px 0 14px;display:grid;grid-template-columns:135px minmax(0,1fr) 112px;gap:13px;align-items:center}
+.bench strong{font-size:1.05rem}.bench b{color:#00675e;font-size:1.4rem;display:block;line-height:1.2}.bars{display:grid;gap:6px}.bars div{height:28px;border-radius:0 5px 5px 0;color:white;text-align:right;font-size:.9rem;line-height:28px;padding-right:9px;white-space:nowrap}
+.bars div:first-child{background:#506981}.bars div:last-child{background:#00796e}
+.note{padding:14px 17px;background:#f1f7f8;border-left:3px solid #00796e;margin-top:15px}
+#mapping{font-weight:600;margin:15px 0}a{color:#006960}
+@media(max-width:680px){section{padding:17px 15px}header div,main{padding:0 12px}.stats{grid-template-columns:repeat(2,1fr)}.bench{grid-template-columns:1fr 90px;gap:6px}.bench strong{grid-column:1/-1}#chart text{font-size:21px}.bars div{font-size:.8rem}#drop{padding:13px}h1{font-size:1.45rem}}
+@media print{body{background:white}button,#drop,.actions,details,header{display:none}section{break-inside:avoid}.bars div{print-color-adjust:exact}}
+</style>
+</head>
+<body>
+<header><div><strong>Pi 4</strong><span>RISC OS &nbsp; / &nbsp; Performance</span></div></header>
+<main>
+<section>
+<h1>What happened while you were dragging?</h1>
+<p>Move a window or scroll for a few seconds. Open <code>Pi4-Studio\dx11-debug.txt</code> from the emulator folder here. The log is read locally in your browser.</p>
+<div id="drop">
+<input id="file" type="file" accept=".txt,.log,text/plain" hidden>
+<button id="choose" type="button" class="main">Choose display log</button>
+<span id="name">Or drop the log here. No Control Bridge required.</span>
+<button type="button" id="again" hidden>Clear</button>
+</div>
+<p id="error" role="alert"></p>
+<div id="view" hidden>
+<div class="actions"><label>Session &nbsp;<select id="session"></select></label><label>Guest screen &nbsp;<select id="mode"></select></label></div>
+<div id="mapping"></div>
+<div id="stats" class="stats" aria-live="polite"></div>
+<div id="motion">
+<h3>Mouse activity</h3>
+<div class="legend"><span class="key" style="--colour:#00796e">Windows redraws/s</span><span class="key" style="--colour:#be5b17">Screen uploads/s</span></div>
+<svg id="chart" viewBox="0 0 828 255" role="img" aria-label="Redraws and screen uploads by activity sample"></svg>
+<p id="range" class="dim"></p>
+<details><summary>See the activity samples</summary><div class="tab"><table>
+<thead><tr><th>Sample</th><th>Elapsed</th><th>Redraws/s</th><th>Uploads/s</th><th>Retries</th><th>Moves</th></tr></thead><tbody id="samples"></tbody>
+</table></div></details>
+</div>
+<p id="counters" class="note"></p>
+</div>
+<details><summary>How to read the figures</summary>
+<p>Studio records a sample about once a second when mouse activity is detected. Pauses between samples can be long. The chart leaves out those gaps. Each rate uses the actual elapsed time. A session average divides total redraws by total sampled seconds.</p>
+<p><strong>Redraws</strong> count Windows presentations, including pointer-only changes. <strong>Screen uploads</strong> count updates from guest video memory. A new pointer position can be shown without a screen upload. Retries count updates deferred by the renderer.</p>
+<p><strong>Skipped</strong> means the display code decided it did not need a fresh copy. The guest refresh setting, the number of redraws and the rate at which a RISC OS application changes its window are different measurements. Older logs contain cumulative counters only.</p>
+<p>Read a fresh copy of the file after each experiment. The log can contain several sessions. The latest with display data opens first. No log contents are saved by this page.</p>
+</details>
+</section>
+<section>
+<h2>ARM speed on the development PC</h2>
+<p class="dim">BBC BASIC · Four passes summing 1 to 850,000 · Lower time is faster</p>
+<div class="legend"><span class="key" style="--colour:#506981">Previous CPU build</span><span class="key" style="--colour:#00796e">Studio</span></div>
+<div class="bench"><strong>1920 × 1080</strong><div class="bars"><div style="width:70.42%">3.012 s</div><div style="width:62.57%">2.676 s</div></div><div><b>11%</b><small>less time</small></div></div>
+<div class="bench"><strong>1440 × 900</strong><div class="bars"><div style="width:100%">4.277 s</div><div style="width:68.01%">2.909 s</div></div><div><b>32%</b><small>less time</small></div></div>
+<p class="dim">Each row represents one paired run on a private 2 GB guest. The 1080p run switched modes before starting. The other run used the restored mode. Compare builds within each row. All four results were 473172136.</p>
+<div class="note">During a separate five-second NetSurf drag at 1920 × 1080, RISC OS reported 144 pointer positions in Studio at 60 Hz and 100 in the earlier setup at 30 Hz. These are guest pointer updates. Use the display log above to measure Windows redraws.</div>
+</section>
+</main>
+<script>
+'use strict';
+function parseLog(text) {
+  const sessions=[];
+  let current;
+  function begin() {
+    current={modes:new Map(),lastFrame:0};
+    sessions.push(current);
+  }
+  function mode(w,h) {
+    const key=w+' × '+h;
+    if(!current.modes.has(key))current.modes.set(key,{moves:[],frame:null,view:null});
+    current.last=key;
+    return current.modes.get(key);
+  }
+  begin();
+  for(const line of text.split(/\r?\n/)){
+    if(line.length>600)continue;
+    if(/^\d+ of \d+ decoders compiled/.test(line)){begin();continue;}
+    let m=/^motion (\d+)x(\d+) in (\d+) ms: (\d+) presents, (\d+) screen updates, (\d+) retries, (\d+) moves/.exec(line);
+    if(m) {
+      const [w,h,ms,p,u,r,x]=m.slice(1).map(Number);
+      if(![w,h,ms,p,u,r,x].every(Number.isSafeInteger)||!ms||!w||!h)continue;
+      mode(w,h).moves.push({ms,p,u,r,x});
+      continue;
+    }
+    m=/^frame (\d+): pipeline up, fb gen \d+, (\d+)x(\d+) bpp (\d+), copied (\d+), skipped (\d+), dropped (\d+), copy (\d+) ms, blitter (seen|absent), mouse moves \d+, buttons \d+(?:, tracked (\d+), clean (\d+))?/.exec(line);
+    if(m){
+      if(+m[1]<=current.lastFrame)begin();
+      current.lastFrame=+m[1];
+      if(+m[2]&&+m[3])mode(m[2],m[3]).frame={frame:+m[1],depth:+m[4],copies:+m[5],skipped:+m[6],retry:+m[7],cost:+m[8],blitter:m[9],tracked:+m[10],clean:+m[11]};
+      continue;
+    }
+    m=/^guest (\d+)x(\d+), client (\d+)x(\d+), display (\d+)x(\d+) at -?\d+,-?\d+/.exec(line);
+    if(m&&+m[1]&&+m[2]&&+m[5]&&+m[6])mode(m[1],m[2]).view=m.slice(1).map(Number);
+  }
+  return sessions.filter(s=>s.modes.size).reverse();
+}
+function summarise(rows) {
+  const totals=rows.reduce((a,v)=>{for(const k of Object.keys(a))a[k]+=v[k];return a;},{ms:0,p:0,u:0,r:0,x:0});
+  return {...totals,rate:totals.ms?1000*totals.p/totals.ms:null,updates:totals.ms?1000*totals.u/totals.ms:null};
+}
+const $=id=>document.getElementById(id);
+let sessions=[],readId=0;
+const number=n=>n.toLocaleString('en-GB');
+function stat(label,value){
+  const box=document.createElement('div'),v=document.createElement('b'),l=document.createElement('span');
+  v.textContent=value;l.textContent=label;box.append(v,l);$('stats').append(box);
+}
+function svg(tag,attrs,label){
+  const n=document.createElementNS('http://www.w3.org/2000/svg',tag);
+  for(const k in attrs)n.setAttribute(k,attrs[k]);
+  if(label!=null)n.textContent=label;
+  $('chart').append(n);
+  return n;
+}
+function chart(rows){
+  const a=rows.slice(-60),offset=rows.length-a.length;
+  const top=Math.max(10,Math.ceil(Math.max(...a.map(r=>1000*Math.max(r.p,r.u)/r.ms))/10)*10);
+  $('chart').replaceChildren();
+  const x=i=>55+(i+.5)*754/a.length, y=v=>214-195*v/top;
+  for(let i=0;i<=4;i++){
+    const level=i*top/4;
+    svg('line',{x1:55,x2:809,y1:y(level),y2:y(level),stroke:'#d9e3e6'});
+    svg('text',{x:43,y:y(level)+5,'text-anchor':'end'},level);
+  }
+  const b=Math.min(26,570/a.length);
+  a.forEach((v,i)=>{
+    const p=1000*v.p/v.ms;
+    const bar=svg('rect',{x:x(i)-b/2,width:b,y:y(p),height:214-y(p),fill:'#00796e',rx:2});
+    const title=document.createElementNS('http://www.w3.org/2000/svg','title');
+    title.textContent='Sample '+(i+1+offset)+' · '+p.toFixed(1)+' redraws/s';bar.append(title);
+    if(i%Math.ceil(a.length/7)===0)svg('text',{x:x(i),y:240,'text-anchor':'middle'},i+1+offset);
+  });
+  svg('polyline',{fill:'none',stroke:'#be5b17','stroke-width':2.5,points:a.map((v,i)=>x(i)+','+y(1000*v.u/v.ms)).join(' ')});
+  a.forEach((v,i)=>svg('circle',{cx:x(i),cy:y(1000*v.u/v.ms),r:3.4,fill:'#be5b17'}));
+  $('samples').replaceChildren();
+  a.forEach((v,i)=>{
+    const row=$('samples').insertRow();
+    for(const item of [offset+i+1,(v.ms/1000).toFixed(3)+' s',(1000*v.p/v.ms).toFixed(1),(1000*v.u/v.ms).toFixed(1),v.r,v.x])
+      row.insertCell().textContent=item;
+  });
+  $('range').textContent='Showing the latest '+a.length+' of '+rows.length+' activity samples. Gaps are omitted. Averages include all samples for this mode.';
+}
+function render(){
+  const data=sessions[+$('session').value].modes.get($('mode').value);
+  const rows=data.moves,f=data.frame;
+  $('stats').replaceChildren();
+  $('motion').hidden=!rows.length;
+  $('mapping').textContent='';
+  if(data.view){
+    const [w,h,cw,ch,dw,dh]=data.view;
+    $('mapping').textContent='Last recorded window '+cw+' × '+ch+' · Desktop '+dw+' × '+dh+' · '+
+      (w===dw&&h===dh?'1:1 pixels':(100*dw/w).toFixed(1)+'% width, '+(100*dh/h).toFixed(1)+'% height');
+  }
+  if(rows.length) {
+    const t=summarise(rows);
+    stat('Redraws/s',t.rate.toFixed(1));stat('Uploads/s',t.updates.toFixed(1));stat('Sampled seconds',(t.ms/1000).toFixed(1));stat('Retries',number(t.r));
+    chart(rows);
+  }else if(f){
+    stat('Screen uploads',number(f.copies));stat('Skipped',number(f.skipped));stat('Retries',number(f.retry));stat('Copy time',number(f.cost)+' ms');
+  }
+  $('stats').hidden=!rows.length&&!f;
+  const notes=[];
+  if(!rows.length)notes.push('No timed motion samples for this mode. The cumulative counters alone cannot give a redraw rate.');
+  if(f){
+    notes.push('Session totals through poll '+number(f.frame)+' include earlier screen modes. '+number(f.skipped)+' copies skipped. Blitter activity '+f.blitter+'.');
+    if(f.tracked>0)notes.push(number(f.clean)+' of '+number(f.tracked)+' write-tracking checks found no changes.');
+  }
+  $('counters').textContent=notes.join(' ');$('counters').hidden=!notes.length;
+}
+function switchSession(){
+  const s=sessions[+$('session').value];
+  $('mode').replaceChildren();
+  for(const key of s.modes.keys())$('mode').add(new Option(key,key));
+  $('mode').value=s.last;render();
+}
+function reset(){
+  readId++;sessions=[];$('view').hidden=true;$('again').hidden=true;$('error').textContent='';
+  $('file').value='';$('name').textContent='Or drop the log here. No Control Bridge required.';
+  for(const id of ['mode','session','chart','stats','samples','mapping','counters','range'])$(id).replaceChildren();
+}
+async function openLog(file){
+  reset();const id=readId;
+  if(!file)return;
+  try{
+    if(file.size>24*1024*1024)throw Error('Choose a display log up to 24 MiB. You can use a copy with only the latest session.');
+    const text=await file.text();
+    if(id!==readId)return;
+    sessions=parseLog(text);
+    if(!sessions.length)throw Error('No Pi 4 display records found. Choose dx11-debug.txt after the desktop appears.');
+    $('name').textContent=file.name;$('again').hidden=false;
+    sessions.forEach((s,i)=>$('session').add(new Option(i===0?'Latest':'Earlier '+i,i)));
+    $('session').value='0';$('view').hidden=false;switchSession();
+  }catch(e){if(id===readId){reset();$('error').textContent=e.message;}}
+}
+$('session').onchange=switchSession;
+$('mode').onchange=render;
+$('choose').onclick=()=>{$('file').value='';$('file').click();};
+$('file').onchange=()=>openLog($('file').files[0]);
+$('again').onclick=reset;
+$('drop').ondragover=e=>{e.preventDefault();$('drop').classList.add('over');};
+$('drop').ondragleave=()=>$('drop').classList.remove('over');
+$('drop').ondrop=e=>{e.preventDefault();$('drop').classList.remove('over');openLog(e.dataTransfer.files[0]);};
+</script>
+</body></html>

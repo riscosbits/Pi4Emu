@@ -1,0 +1,1874 @@
+/* hostfs.c — the HostFS module body (riscos-pi4/FSDESIGN-V1.md).
+ *
+ * A filing system over the vmchannel doorbell.  Each FileSwitch call puts
+ * its registers into one request block, rings the doorbell, and takes the
+ * registers back: the host does the work, including reaching the caller's
+ * buffers by walking the guest's page tables.
+ *
+ * Built to run from ROM.  A module on the ROM chain executes in place, out
+ * of read-only memory, so this module
+ *
+ *   - keeps every variable in one workspace claimed from the RMA at
+ *     initialisation, whose address lives in the module's private word
+ *     (struct hostws, below);
+ *   - holds no absolute address, so nothing in the image needs relocating
+ *     wherever it lands.  Link appends self-relocation code only to a
+ *     module that imports __RelocCode, and s.head does not; the constant
+ *     data that C would reach through an address — the error blocks, the
+ *     FS information block — is in s.head, reached with ADR;
+ *   - links no C library.  C:o.stubs initialises by patching the stub
+ *     vectors inside the image, and its module entry claims the private
+ *     word for the C runtime.  So there is no printf and no division here,
+ *     and swix() in s.head stands in for _kernel_swi.
+ *
+ * Build,feb assembles s.head with objasm, compiles this with cc, and links
+ * the two with link -rmf.  `decaof -r o.hostfs` must list no relocation
+ * but PC-relative ones.  The same image soft-loads with RMLoad.
+ */
+
+#define NULL ((void *)0)
+
+/* The two DDE kernel.h types the code is written against, as that header
+ * defines them, so the handlers still read in PRM register terms. */
+typedef struct { int r[10]; } _kernel_swi_regs;
+typedef struct { int errnum; char errmess[252]; } _kernel_oserror;
+
+typedef unsigned int   uint32_t;
+typedef int            int32_t;
+typedef unsigned char  uint8_t;
+
+/* ---- the doorbell ------------------------------------------------- */
+
+/* RISC OS maps peripherals into logical space on demand, not at a
+ * fixed window: OS_Memory 13 (MapIOPermanent) hands back the logical
+ * base for the doorbell's physical page at 0xFE005000 (mirrored by
+ * QEMU beside the system timer in the high peripheral window).  The
+ * logical address is only known at runtime. */
+#define VMCH_PHYS        0xFE005000u
+#define VMCH_SIZE        0x1000u
+#define VMCH_MAGIC      0x00
+#define VMCH_FEATURES   0x08
+#define VMCH_CMD        0x0C
+#define VMCH_MAGIC_VALUE 0x48434D56u
+#define VMCH_FEATURE_FS 0x1u
+#define VMCH_FEATURE_FSENTRY  0x8u      /* v1 register-frame commands */
+#define VMCH_FEATURE_VIRTADDR 0x10u     /* host walks the guest's MMU */
+
+#define VMCH_MAX_ARG 4032   /* 64-byte header + 4032 = one 4 KB page */
+#define VMCH_MAX_OPEN 255               /* device handle slots, 1-based
+                                         * (FileCore's limit; issue #19) */
+#define VMCH_MAX_NAME 256                /* 255-char leaf + NUL (issue #16) */
+#define VMCH_CAT_ENTRY (20 + VMCH_MAX_NAME)     /* one CAT wire entry */
+#define VMCH_CAT_PER_PAGE (VMCH_MAX_ARG / VMCH_CAT_ENTRY)  /* most per reply */
+
+/* The request block, mirroring include/hw/misc/vmchannel.h exactly.
+ * The device reads BYTE offsets; the previous H_* word indices
+ * mismatched every field past CMD, so rc/arglen/handle were read from
+ * bytes the device never writes.  One struct, byte-accurate, so the
+ * two sides cannot drift again. */
+struct vmreq {
+    uint32_t cmd;                       /* +0  VMCH_HDR_CMD */
+    uint32_t seq;                       /* +4  VMCH_HDR_SEQ */
+    uint32_t rc;                        /* +8  VMCH_HDR_RC */
+    uint32_t handle;                    /* +12 VMCH_HDR_HANDLE */
+    uint32_t arglen;                    /* +16 VMCH_HDR_ARGLEN */
+    uint8_t  scratch[44];               /* +20 VMCH_HDR_ARG .. +63 */
+    uint8_t  data[VMCH_MAX_ARG];        /* +64 VMCH_HDR_SIZE */
+};
+
+/* word n of the scratch arg area (READ/WRITE buffer+count, SEEK
+ * offset+whence, SETSIZE size) */
+#define REQW(n) (*(uint32_t *)&req->scratch[(n) * 4])
+
+/* v1: the register frame goes on the wire and the host does the work.
+ * scratch[] starts at +20, which is where R0..R7 live, so REQW(n) is Rn. */
+#define C_FS_GETBYTES 0x101
+#define C_FS_PUTBYTES 0x102
+#define C_FS_ARGS     0x103
+#define C_FS_FILE     0x105
+#define C_FS_FUNC     0x106
+#define C_RENAME      10
+
+#define C_PING     0
+#define C_OPEN     1
+#define C_CLOSE    2
+#define C_READ     3
+#define C_WRITE    4
+#define C_SEEK     5
+#define C_FILEARGS 6
+#define C_CAT      7
+#define C_CREATE   8
+#define C_DELETE   9
+#define C_SETSIZE 18
+#define C_TIME    17   /* response: host UTC, 8 bytes of centiseconds since 1900 */
+
+#define RC_OK        0
+#define RC_NOROOT    1
+#define RC_NOTFOUND  2
+#define RC_ACCESS    3
+#define RC_BADPATH   4
+#define RC_FULL      5
+#define RC_HANDLES   6
+#define RC_NOTDIR    7
+#define RC_ISDIR     8
+#define RC_BADCMD    9
+#define RC_IOERR    10
+#define RC_BADADDR  11   /* a guest address would not translate */
+#define RC_NOTEMPTY 12   /* a directory that still holds something */
+#define RC_LOCKED   13   /* object locked against change (issue #12) */
+#define RC_OPEN     14   /* object is open (issue #19) */
+
+/* The host marks a directory in the response `type` field with this
+ * out-of-band value, not filetype 0, so a real type-&000 file is not
+ * mistaken for a directory (issue #13).  Mirrors VMCH_TYPE_DIR in
+ * include/hw/misc/vmchannel.h; 0x1000 is RISC OS's DirType. */
+#define VMCH_TYPE_DIR 0x1000
+
+#define O_READ   0x1u
+#define O_WRITE  0x2u
+#define O_CREATE 0x4u
+#define O_TRUNC  0x8u
+
+/* XSWI numbers (swis.h pulls in a large generated header; these four
+ * are all this module needs) */
+#define XOS_Write0          0x20002
+#define XOS_NewLine         0x20003
+#define XOS_CLI             0x20005
+#define XOS_Byte            0x20006
+#define XOS_Word            0x20007
+#define XOS_File            0x20008
+#define XOS_Module          0x2001E
+#define XOS_FSControl       0x20029
+#define XOS_Memory          0x20068
+#define XOS_ConvertStandardDateAndTime 0x200C0
+
+/* in s.head: any SWI, as its X form, through OS_CallASWIR12 */
+_kernel_oserror *swix(int swi, const _kernel_swi_regs *in,
+                      _kernel_swi_regs *out);
+
+/* in s.head: OS_FSControl 12 with the information block there */
+_kernel_oserror *hostfs_register(void *pw);
+
+/* in s.head: Free_Register (or with deregister, Free_DeRegister) so that
+ * *ShowFree and the filer's Free window can read HostFS's free space */
+struct hostws;
+_kernel_oserror *hostfs_free_register(struct hostws *ws, int deregister);
+
+/* in s.head: the start-up callback, and the hook that keeps CMOS on the
+ * share — op 0 add the callback, 1 remove it, 2 claim ByteV, 3 release it */
+_kernel_oserror *hostfs_cmos_hooks(void *pw, int op);
+#define CMOS_CALLBACK_ADD     0
+#define CMOS_CALLBACK_REMOVE  1
+#define CMOS_BYTEV_CLAIM      2
+#define CMOS_BYTEV_RELEASE    3
+void hostfs_startup(void *pw);
+
+/* in s.head: the constant error blocks, by number, in its table's order */
+_kernel_oserror *hostfs_error(int which);
+#define ERR_NOTFOUND     0
+#define ERR_ACCESS       1
+#define ERR_BADPATH      2
+#define ERR_FULL         3
+#define ERR_NODEV        4
+#define ERR_NOMAP        5
+#define ERR_BADMAGIC     6
+#define ERR_NOFS         7
+#define ERR_UNSUPPORTED  8
+#define ERR_OLDHOST      9
+#define ERR_RETIRED      10
+
+#define err_notfound     (*hostfs_error(ERR_NOTFOUND))
+#define err_access       (*hostfs_error(ERR_ACCESS))
+#define err_badpath      (*hostfs_error(ERR_BADPATH))
+#define err_full         (*hostfs_error(ERR_FULL))
+#define err_nodev        (*hostfs_error(ERR_NODEV))
+#define err_nomap        (*hostfs_error(ERR_NOMAP))
+#define err_badmagic     (*hostfs_error(ERR_BADMAGIC))
+#define err_nofs         (*hostfs_error(ERR_NOFS))
+#define err_unsupported  (*hostfs_error(ERR_UNSUPPORTED))
+#define err_oldhost      (*hostfs_error(ERR_OLDHOST))
+#define err_retired      (*hostfs_error(ERR_RETIRED))
+
+/* the one disc HostFS has */
+#define DISC_NAME        "HostFS"
+#define DISC_NAME_LEN    6u
+
+/* Called from the veneers in s.head.  The FS entries receive the caller's
+ * R0-R9 as a block they may rewrite, and the private word pointer. */
+_kernel_oserror *hostfs_init(const char *cmd_tail, int podule_base, void *pw);
+_kernel_oserror *hostfs_final(int fatal, int podule_base, void *pw);
+_kernel_oserror *hostfs_commands(const char *arg_string, int argc,
+                                 int cmd_no, void *pw);
+_kernel_oserror *fsentry_open_handler(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *fsentry_get_handler(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *fsentry_put_handler(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *fsentry_args_handler(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *fsentry_close_handler(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *fsentry_file_handler(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *fsentry_func_handler(_kernel_swi_regs *r, void *pw);
+
+/* one catalogue entry as cached from CAT */
+struct catent {
+    uint32_t load, exec, len, attr, type;
+    char name[VMCH_MAX_NAME];
+};
+
+/*
+ * Everything this module writes.
+ *
+ * A module on the ROM chain executes in place and may not write its own
+ * image, so no variable can be a C static: from ROM a store into one is a
+ * data abort at the image offset of the variable.  It all lives here
+ * instead, in one block claimed from the RMA in hostfs_init, whose address
+ * is kept in the module's private word — the word R12 points at on every
+ * entry, which the veneers in s.head hand each handler as `pw`, and which
+ * FSControl_AddFS hands FileSwitch so that the FS entry veneers get it too.
+ *
+ * There is deliberately no file-scope pointer to this block.  That pointer
+ * would itself be a writable static, and assigning it in init is exactly
+ * the store that aborts from ROM.  Every function that needs the workspace
+ * is given it: handlers take it from pw with WS_OF(), helpers receive it as
+ * their first argument.
+ *
+ * The macros keep the old names readable (`req->cmd`) and require a `ws` in
+ * scope, so a function that was not given the workspace fails to compile
+ * rather than quietly touching something else.  `seq` has no macro: struct
+ * vmreq has a member of that name, and the macro would rewrite `req->seq`
+ * too.
+ *
+ * Constant data stays in the image, which ROM leaves readable: string
+ * literals, which cc addresses PC-relative, and in s.head the error
+ * blocks and the FS information block.
+ */
+struct hostws {
+    uint32_t w_freesave[8];             /* FreeEntry's registers, in s.head:
+                                         * it must be first */
+    volatile uint32_t *w_vmch;          /* doorbell, from OS_Memory 13 */
+    struct vmreq *w_req;                /* page-aligned inside w_reqstore */
+    uint32_t w_req_phys;                /* its physical address */
+    uint32_t w_seq;
+    int w_registered;
+    int w_cmos_saving;                  /* on ByteV, saving to $.CMOS */
+    uint32_t w_hptr[VMCH_MAX_OPEN];     /* per handle; handles are 1-based */
+    uint32_t w_hext[VMCH_MAX_OPEN];
+    uint32_t w_hload[VMCH_MAX_OPEN];
+    uint32_t w_hexec[VMCH_MAX_OPEN];
+    _kernel_oserror w_err_func;         /* the errors formatted at run time */
+    _kernel_oserror w_err_badaddr;
+    _kernel_oserror w_err_host;
+    uint32_t w_fail_cmd;                /* the last request the host refused, */
+    uint32_t w_fail_r0;                 /* and its R0, for rc_to_error */
+    uint32_t w_xfer_rc;                 /* the host's answer to the last
+                                         * GetBytes or PutBytes */
+    struct catent w_catents[VMCH_CAT_PER_PAGE];
+    /* The request block must be one whole page, and Norcroft has no
+     * aligned attribute: over-allocate and line the block up in init. */
+    uint8_t w_reqstore[sizeof(struct vmreq) + 4096];
+};
+
+#define WS_OF(pw)        (*(struct hostws **)(pw))
+
+#define vmch             (ws->w_vmch)
+#define req              (ws->w_req)
+#define req_phys         (ws->w_req_phys)
+#define registered       (ws->w_registered)
+#define hptr             (ws->w_hptr)
+#define hext             (ws->w_hext)
+#define hload            (ws->w_hload)
+#define hexec            (ws->w_hexec)
+#define err_func_buf     (ws->w_err_func)
+#define err_badaddr_buf  (ws->w_err_badaddr)
+#define err_host_buf     (ws->w_err_host)
+#define catents          (ws->w_catents)
+#define reqstore         (ws->w_reqstore)
+
+#define vmch_reg(idx) (vmch[idx])
+
+/* Per-handle state, for FSEntry_Args: the doorbell is stateless (each
+ * op carries its own seek), so ptr/ext/load/exec live here instead.
+ * Device handles are 1-based; 0 means no file. */
+/* FileSwitch buffer size: power of two, 64..1024 (PRM 2-541).  Take the
+ * maximum — the doorbell, not the copy, is what a transfer costs. */
+#define HOSTFS_BUFSIZE 1024u
+
+
+/* Built per-call so the offset of the first unreachable byte is in the
+ * message.  A short transfer is nearly always a partial-coverage bug in
+ * whatever prepared the buffer, and the offset points straight at it —
+ * "+258300" says the last page was missed, which a bare "not mapped"
+ * would have left to a diagnostic build to discover. */
+
+/* "unsupported operation" with no number turned one missing reason code
+ * into an afternoon of reading FileSwitch; say which. */
+/* string building, in place of sprintf: each returns the new end */
+static char *str_copy(char *d, const char *src)
+{
+    while ((*d = *src++) != 0) {
+        d++;
+    }
+    return d;
+}
+
+/* One decimal digit of n at place value p, by subtraction: cc compiles
+ * division to a call into the C library, which this module does not link. */
+static char *dec_digit(char *d, uint32_t *n, uint32_t p, int *started)
+{
+    char c = '0';
+
+    while (*n >= p) {
+        *n -= p;
+        c++;
+    }
+    if (c != '0' || *started || p == 1u) {
+        *d++ = c;
+        *started = 1;
+    }
+    return d;
+}
+
+static char *str_dec(char *d, uint32_t n)
+{
+    int started = 0;
+
+    d = dec_digit(d, &n, 1000000000u, &started);
+    d = dec_digit(d, &n, 100000000u, &started);
+    d = dec_digit(d, &n, 10000000u, &started);
+    d = dec_digit(d, &n, 1000000u, &started);
+    d = dec_digit(d, &n, 100000u, &started);
+    d = dec_digit(d, &n, 10000u, &started);
+    d = dec_digit(d, &n, 1000u, &started);
+    d = dec_digit(d, &n, 100u, &started);
+    d = dec_digit(d, &n, 10u, &started);
+    d = dec_digit(d, &n, 1u, &started);
+    *d = 0;
+    return d;
+}
+
+/* An entry reason this module does not do, named with its number.  The
+ * prefix is the whole "HostFS: FSEntry_xxx " literal from the caller: a
+ * literal shared between functions is reached through an absolute address,
+ * which a ROM image cannot hold. */
+static _kernel_oserror *unsupported_reason(struct hostws *ws,
+                                           const char *prefix,
+                                           uint32_t reason)
+{
+    char *p;
+
+    err_func_buf.errnum = 0x1E8;
+    p = str_copy(err_func_buf.errmess, prefix);
+    p = str_dec(p, reason);
+    (void)str_copy(p, " is not supported");
+    return &err_func_buf;
+}
+
+
+static _kernel_oserror *badaddr_at(struct hostws *ws, uint32_t off)
+{
+    char *p;
+
+    err_badaddr_buf.errnum = 0x1E9;
+    p = str_copy(err_badaddr_buf.errmess,
+                 "HostFS: transfer buffer not mapped at +");
+    (void)str_dec(p, off);
+    return &err_badaddr_buf;
+}
+
+/* The request a failure came back from, spelt as the host's trace spells
+ * it, so that "cmd 258" in a message and "cmd=258" in vmch-trace.txt are
+ * seen to be the same thing. */
+static const char *req_name(uint32_t cmd)
+{
+    switch (cmd) {
+    case C_OPEN:        return "OPEN";
+    case C_CLOSE:       return "CLOSE";
+    case C_READ:        return "READ";
+    case C_WRITE:       return "WRITE";
+    case C_SEEK:        return "SEEK";
+    case C_FILEARGS:    return "FILEARGS";
+    case C_CAT:         return "CAT";
+    case C_CREATE:      return "CREATE";
+    case C_DELETE:      return "DELETE";
+    case C_RENAME:      return "RENAME";
+    case C_SETSIZE:     return "SETSIZE";
+    case C_TIME:        return "TIME";
+    case C_FS_GETBYTES: return "FS_GETBYTES";
+    case C_FS_PUTBYTES: return "FS_PUTBYTES";
+    case C_FS_ARGS:     return "FS_ARGS";
+    case C_FS_FILE:     return "FS_FILE";
+    case C_FS_FUNC:     return "FS_FUNC";
+    }
+    return "request";
+}
+
+/* A host answer as a RISC OS error.  The ordinary ones keep their fixed
+ * blocks.  The rest used to share one "unsupported operation", so a
+ * recursive *Copy that stopped left no way to tell which call had failed
+ * or why (ROS_PRIVATE issue #6); now each says what the host reported and
+ * which request it reported it for, from vmch_go's record — the failing
+ * request can be followed by a cleanup one before the error is built. */
+static _kernel_oserror *rc_to_error(struct hostws *ws, uint32_t rc)
+{
+    const char *what;
+    char *p;
+
+    switch (rc) {
+    case RC_OK: return NULL;
+    case RC_NOTFOUND: return &err_notfound;
+    case RC_ACCESS: case RC_HANDLES: return &err_access;
+    case RC_BADPATH: return &err_badpath;
+    case RC_FULL:
+        /* The host answers FULL for a directory too long to list and for
+         * a write that ran out of room; the fixed block only says the
+         * first. */
+        if (ws->w_fail_cmd == C_FS_PUTBYTES || ws->w_fail_cmd == C_FS_ARGS) {
+            err_host_buf.errnum = 0x1C6;    /* FileCore's is &C6 */
+            (void)str_copy(err_host_buf.errmess, "HostFS: host disc full");
+            return &err_host_buf;
+        }
+        return &err_full;
+    case RC_NOROOT: return &err_nofs;
+    case RC_NOTEMPTY:
+        err_host_buf.errnum = 0x1B4;    /* FileCore's is &B4 */
+        (void)str_copy(err_host_buf.errmess, "HostFS: directory not empty");
+        return &err_host_buf;
+    case RC_LOCKED:                     /* FileCore's own numbers and text, */
+        err_host_buf.errnum = 0xC3;     /* so a reference-comparison test */
+        (void)str_copy(err_host_buf.errmess, /* sees the same error (#12) */
+                       "This item is locked to stop changes being made to it");
+        return &err_host_buf;
+    case RC_OPEN:
+        err_host_buf.errnum = 0xC2;     /* FileCore's "already open" (#19) */
+        (void)str_copy(err_host_buf.errmess, "This file is already open");
+        return &err_host_buf;
+    case RC_NOTDIR:
+        err_host_buf.errnum = 0x1EB;
+        what = "HostFS: not a directory";
+        break;
+    case RC_ISDIR:
+        err_host_buf.errnum = 0x1EC;
+        what = "HostFS: is a directory";
+        break;
+    case RC_BADCMD:
+        err_host_buf.errnum = 0x1ED;
+        what = "HostFS: request not known to this emulator";
+        break;
+    case RC_IOERR:
+        err_host_buf.errnum = 0x1EE;
+        what = "HostFS: host I/O error";
+        break;
+    case RC_BADADDR:
+        err_host_buf.errnum = 0x1E9;
+        what = "HostFS: buffer not reachable by the host";
+        break;
+    default:
+        err_host_buf.errnum = 0x1EF;
+        what = "HostFS: unexpected reply from the host";
+        break;
+    }
+    p = str_copy(err_host_buf.errmess, what);
+    *p++ = ' ';                         /* as characters: *HostFSStatus has
+                                         * the same two-character literal,
+                                         * and cc pools a literal shared by
+                                         * two functions behind an absolute
+                                         * address */
+    *p++ = '(';
+    p = str_copy(p, req_name(ws->w_fail_cmd));
+    if (ws->w_fail_cmd == C_FS_ARGS || ws->w_fail_cmd == C_FS_FILE ||
+        ws->w_fail_cmd == C_FS_FUNC) {
+        *p++ = ' ';
+        p = str_dec(p, ws->w_fail_r0);
+    }
+    p = str_copy(p, ": cmd ");
+    p = str_dec(p, ws->w_fail_cmd);
+    p = str_copy(p, ", rc ");
+    p = str_dec(p, rc);
+    *p++ = ')';
+    *p = 0;
+    return &err_host_buf;
+}
+
+/* ---- the transport -------------------------------------------------- */
+
+static uint32_t vmch_go(struct hostws *ws)
+{
+    uint32_t cmd = req->cmd, r0 = REQW(0);
+
+    req->seq = ++ws->w_seq;
+    req->rc = 0xFFFFFFFFu;             /* poison: an unanswered request stays visible */
+    vmch_reg(VMCH_CMD / 4) = req_phys; /* the device DMAs physical, not logical */
+    if (req->rc != RC_OK) {
+        /* Taken before the doorbell: the host may write exit registers
+         * over R0.  Only a refusal is kept, so a successful cleanup
+         * request after it (a close after a failed open) cannot overwrite
+         * what rc_to_error will name. */
+        ws->w_fail_cmd = cmd;
+        ws->w_fail_r0 = r0;
+    }
+    return req->rc;
+}
+
+static uint32_t vmch_arglen(struct hostws *ws)
+{
+    return req->arglen;
+}
+
+/* path: NUL-terminated RISC OS path into the arg area.  A path that
+ * does not fit is an error the caller reports as a bad path -- sent
+ * truncated it would reach the host as a different object's name and
+ * come back a confusing NOTFOUND. */
+static int put_two_paths(struct hostws *ws, const char *a, const char *b)
+{
+    char *arg = (char *)req->data;
+    uint32_t i = 0, j;
+
+    for (j = 0; (unsigned char)a[j] >= 32 && i < VMCH_MAX_ARG - 2; j++) {
+        arg[i++] = a[j];
+    }
+    if ((unsigned char)a[j] >= 32) {
+        return 0;                      /* ran out of room mid-path */
+    }
+    arg[i++] = '\n';                  /* the device splits on this */
+    for (j = 0; (unsigned char)b[j] >= 32 && i < VMCH_MAX_ARG - 1; j++) {
+        arg[i++] = b[j];
+    }
+    if ((unsigned char)b[j] >= 32) {
+        return 0;
+    }
+    arg[i] = 0;
+    req->arglen = i;
+    return 1;
+}
+
+static int put_path(struct hostws *ws, const char *path)
+{
+    char *arg = (char *)req->data;
+    uint32_t i = 0;
+
+    while (path[i] && i < VMCH_MAX_ARG - 1) {
+        arg[i] = path[i];
+        i++;
+    }
+    if (path[i]) {
+        return 0;                      /* longer than the arg area */
+    }
+    arg[i] = 0;
+    req->arglen = i;
+    return 1;
+}
+
+
+/* FILEARGS response: size, type, attr, cs_lo, cs_hi, load, exec.
+ * load and exec are computed host-side; nothing in this module
+ * knows how a load address is put together any more. */
+static uint32_t info_of(struct hostws *ws, const char *path,
+                        uint32_t *size, uint32_t *type,
+                        uint32_t *attr, uint32_t *cs_lo, uint32_t *cs_hi,
+                        uint32_t *load, uint32_t *exec)
+{
+    uint32_t rc;
+    uint32_t *resp;
+
+    req->cmd = C_FILEARGS;
+    req->handle = 0;
+    if (!put_path(ws, path)) {
+        return RC_BADPATH;
+    }
+    rc = vmch_go(ws);
+    if (rc != RC_OK) {
+        return rc;
+    }
+    if (vmch_arglen(ws) != 28u) {
+        return RC_IOERR;               /* a short reply is the device
+                                        * failing, and rc_to_error's
+                                        * nearest truth says so */
+    }
+    resp = (uint32_t *)req->data;
+    *size = resp[0];
+    *type = resp[1];
+    *attr = resp[2];
+    *cs_lo = resp[3];
+    *cs_hi = resp[4];
+    *load = resp[5];                 /* computed host-side: the module */
+    *exec = resp[6];                 /* never has to know the format */
+    return RC_OK;
+}
+
+/* object type in the OS_File sense: 1 file, 2 directory, 0 none */
+static uint32_t objtype_of(uint32_t rc, uint32_t type)
+{
+    if (rc != RC_OK) {
+        return 0;
+    }
+    return type == VMCH_TYPE_DIR ? 2 : 1;
+}
+
+/* FSEntry_File on the host: R0 reason, R2 load, R3 exec, R5 attr, and the
+ * path inline.  The host decides what they mean — including that setting
+ * a type renames the file — so this passes them through and nothing
+ * more. */
+static uint32_t file_on_host(struct hostws *ws, _kernel_swi_regs *r,
+                             const char *name)
+{
+    req->cmd = C_FS_FILE;
+    req->handle = 0;
+    REQW(0) = (uint32_t)r->r[0];
+    REQW(2) = (uint32_t)r->r[2];
+    REQW(3) = (uint32_t)r->r[3];
+    REQW(4) = (uint32_t)r->r[4];    /* reason 7: start address; the file's
+                                     * extent is R5-R4 (issue #15) */
+    REQW(5) = (uint32_t)r->r[5];
+    if (!put_path(ws, name)) {
+        return RC_BADPATH;
+    }
+    return vmch_go(ws);
+}
+
+static uint32_t vmch_req_close(struct hostws *ws, uint32_t h)
+{
+    req->cmd = C_CLOSE;
+    req->handle = h;
+    req->arglen = 0;
+    return vmch_go(ws);
+}
+
+/* ---- guest buffer plumbing ------------------------------------------ */
+
+/* OS_Memory 0: translate one logical address to physical.  The device
+ * DMAs physical memory, so every guest buffer address must go through
+ * this before it enters a request block. */
+struct pbrec {
+    int32_t  page;                  /* physical page number */
+    uint32_t log;                   /* logical address */
+    uint32_t phys;                  /* physical address */
+};
+
+
+/* Move n bytes between the file (at file offset ptr) and guest memory
+ * at logical address mem.  Chunks never cross a 4KB page, so each
+ * translated address stays valid for the whole chunk.  Returns bytes
+ * moved; the per-handle pointer is maintained by the caller. */
+/*
+ * The host reads the guest's translation tables as they stand and cannot
+ * fault a page in.  RISC OS maps application space lazily, so a buffer
+ * the client has only just claimed is present as far as the client has
+ * touched it and no further — measured: an untouched 256 KiB DIM
+ * translates for 252 bytes, to the end of its first page, and no more.
+ *
+ * Touch it from here, one byte per page, in guest code.  That is the
+ * same access any other filing system makes when it writes the caller's
+ * buffer, and it goes through the guest's own abort handler, which is
+ * what maps the page.  A byte is read rather than written so the buffer
+ * is not disturbed if the transfer then fails.
+ *
+ * Safe only because this is the GBPB path.  PRM2 warns for FSEntry_Func
+ * 9, 10 and 11 that "the buffer pointed to by R2 will not have been
+ * validated with OS_ValidateAddress, because FileSwitch doesn't know how
+ * big the buffer has to be" — and carries no such warning for
+ * GetBytes/PutBytes, where the count is in R3 and FileSwitch does know.
+ * So a wild pointer should not reach here, only an in-slot page the
+ * client has not yet faulted in.  If one ever does, this aborts, and the
+ * fix is an OS_ValidateAddress check before the loop with the BadWrt
+ * error the PRM names.  Those Func entries must validate for themselves
+ * when they are written.
+ */
+static void touch_pages(uint32_t mem, uint32_t n)
+{
+    volatile const uint8_t *p = (volatile const uint8_t *)mem;
+    uint32_t i;
+    uint8_t sink = 0;
+
+    if (n == 0) {
+        return;
+    }
+    for (i = 0; i < n; i += 0x1000u) {
+        sink = (uint8_t)(sink | p[i]);
+    }
+    sink = (uint8_t)(sink | p[n - 1]);   /* the final partial page */
+    (void)sink;
+}
+
+static uint32_t xfer_once(struct hostws *ws, uint32_t h, uint32_t ptr,
+                          uint32_t mem, uint32_t n, int is_write)
+{
+    /* One round trip, whatever the size or alignment.  `mem` goes on the
+     * wire as the guest's own logical address and the host walks the MMU
+     * to reach it; `ptr` is the file offset, so there is no seek.
+     *
+     * This replaces a loop that split every transfer at 4 KiB, called
+     * OS_Memory per chunk to get a physical address, and issued a SEEK
+     * before each READ — two doorbells per page, and on a failed
+     * translation it used the logical address as if it were physical.
+     * A 256 KiB read cost 130 round trips; it now costs one. */
+    req->cmd = (uint32_t)(is_write ? C_FS_PUTBYTES : C_FS_GETBYTES);
+    req->arglen = 0;
+    REQW(1) = h;
+    REQW(2) = mem;
+    REQW(3) = n;
+    REQW(4) = ptr;
+    {
+        uint32_t rc = vmch_go(ws);
+
+        ws->w_xfer_rc = rc;
+        if (rc == RC_OK) {
+            return n;
+        }
+        /* On a partly-mapped buffer the host reports in R3 how far the
+         * translation got.  Hand that back so the caller can tell a
+         * short transfer from nothing at all. */
+        if (rc == RC_BADADDR) {
+            return REQW(3);
+        }
+        return 0;
+    }
+}
+
+static uint32_t xfer(struct hostws *ws, uint32_t h, uint32_t ptr,
+                     uint32_t mem, uint32_t n, int is_write)
+{
+    uint32_t moved = xfer_once(ws, h, ptr, mem, n, is_write);
+
+    if (moved != n && ws->w_xfer_rc == RC_BADADDR) {
+        /* Short: the tail of the buffer is not mapped yet.  Fault it in
+         * and go again.  One retry is enough — after touching, every
+         * page of the buffer is present — and the common case never
+         * gets here, so the fast path stays at one doorbell.  Any other
+         * refusal would only be refused again. */
+        touch_pages(mem, n);
+        moved = xfer_once(ws, h, ptr, mem, n, is_write);
+    }
+    return moved;
+}
+
+
+/* Map the doorbell on first use: OS_Memory 13 fails when called from
+ * a module's init (the IO dynamic area is off-limits mid-module-load),
+ * but works from any normal context, as the status probe proved.
+ * vmch is published only after magic and features validate, so a map
+ * onto a wrong page can never be cached. */
+static _kernel_oserror *ensure_vmch(struct hostws *ws)
+{
+    _kernel_swi_regs r;
+    _kernel_oserror *e;
+    volatile uint32_t *v;
+
+    if (vmch) {
+        return NULL;
+    }
+    r.r[0] = 13;                     /* OS_Memory: MapIOPermanent */
+    r.r[1] = (int)VMCH_PHYS;
+    r.r[2] = (int)VMCH_SIZE;
+    e = swix(XOS_Memory, &r, &r);
+    if (e != NULL || r.r[3] == 0) {
+        return &err_nomap;
+    }
+    v = (volatile uint32_t *)r.r[3];
+    if (v[VMCH_MAGIC / 4] != VMCH_MAGIC_VALUE) {
+        return &err_badmagic;
+    }
+    if (!(v[VMCH_FEATURES / 4] & VMCH_FEATURE_FS)) {
+        return &err_nofs;
+    }
+    /* v1 is required, not preferred.  The v0 transfer path translated
+     * addresses in the guest and fell back to the identity mapping when
+     * OS_Memory failed, writing file data wherever that landed; falling
+     * back to it silently would be worse than not loading. */
+    if ((v[VMCH_FEATURES / 4] & (VMCH_FEATURE_FSENTRY | VMCH_FEATURE_VIRTADDR))
+        != (VMCH_FEATURE_FSENTRY | VMCH_FEATURE_VIRTADDR)) {
+        return &err_oldhost;
+    }
+    /* The device DMAs physical addresses.  The block is one page-aligned
+     * page, so a single OS_Memory 0 translation covers all of it. */
+    {
+        struct pbrec pb;
+        _kernel_swi_regs pr;
+        pb.page = -1;
+        pb.log = (uint32_t)req;
+        pb.phys = 0;
+        pr.r[0] = (1u << 9) | (1u << 13);
+        pr.r[1] = (int)&pb;
+        pr.r[2] = 1;
+        if (swix(XOS_Memory, &pr, &pr) != NULL || pb.phys == 0) {
+            return &err_nomap;
+        }
+        req_phys = pb.phys;
+    }
+    vmch = v;
+    return NULL;
+}
+
+/* ---- FS entry handlers: r->r[] is the caller's register frame ------- */
+
+_kernel_oserror *fsentry_open_handler(_kernel_swi_regs *r, void *pw)
+{
+    struct hostws *ws = WS_OF(pw);
+
+    {
+        _kernel_oserror *me = ensure_vmch(ws);
+        if (me != NULL) {
+            return me;
+        }
+    }
+
+    uint32_t mode = (uint32_t)r->r[0];
+    const char *name = (const char *)r->r[1];
+    uint32_t flags = O_READ;
+    uint32_t rc, h, idx;
+    uint32_t load = 0, exec = 0;
+    uint32_t size = 0, type = 0xFFF, attr = 0, cs_lo = 0, cs_hi = 0;
+
+
+    /* FSEntry_Open modes (PRM2 2-542): 0 read, 2 update; 1 is the
+     * RISC OS 2 create+update, kept for compatibility.  FileSwitch
+     * pre-creates via FSEntry_File 7 for OPENOUT, so nothing needs the
+     * truncation -- and mode 1 is *update*: a legacy caller opening an
+     * existing file must not have it wiped, which O_TRUNC did. */
+    if (mode == 1) {
+        flags = O_WRITE | O_CREATE;
+    } else if (mode == 2) {
+        flags = O_WRITE | O_READ;
+    }
+
+    req->cmd = C_OPEN;
+    req->handle = flags;
+    if (!put_path(ws, name)) {
+        return &err_badpath;
+    }
+    rc = vmch_go(ws);
+    if (rc != RC_OK) {
+        return rc_to_error(ws, rc);
+    }
+    h = req->handle;
+    if (h == 0 || h > VMCH_MAX_OPEN) {
+        return &err_access;             /* 0 means "no file open" */
+    }
+    idx = h - 1;
+
+    rc = info_of(ws, name, &size, &type, &attr, &cs_lo, &cs_hi, &load, &exec);
+    if (rc == RC_NOTFOUND) {
+        size = 0;                       /* newly created file */
+        type = 0xFFF;
+    } else if (rc != RC_OK) {
+        vmch_req_close(ws, h);
+        return rc_to_error(ws, rc);
+    }
+
+    hptr[idx] = 0;
+    hext[idx] = size;
+    hload[idx] = load;
+    hexec[idx] = exec;
+
+    /* File information word, PRM 2-542.  Bit 28 (unbuffered GBPB) must
+     * stay CLEAR: it tells FileSwitch the FS_gbpb entry handles multi-
+     * byte transfers itself, and this module leaves that entry (info
+     * block word 10) zero, so setting it dispatched every transfer into
+     * nothing.  Buffered instead: R2 carries a buffer size, which
+     * PRM 2-541 requires to be a power of two between 64 and 1024, and
+     * FileSwitch then drives GetBytes/PutBytes in whole blocks and
+     * tracks PTR#/EXT# for us. */
+    r->r[0] = (int)((1u << 31) | (1u << 30) |
+                    ((type == VMCH_TYPE_DIR) ? (1u << 29) : 0u)); /* 29: dir */
+    r->r[1] = (int)h;
+    r->r[2] = HOSTFS_BUFSIZE;
+    r->r[3] = (int)((type == VMCH_TYPE_DIR) ? 0 : size);   /* extent */
+    /* allocated space: must be a multiple of the buffer size */
+    r->r[4] = (int)((size + (HOSTFS_BUFSIZE - 1u)) & ~(HOSTFS_BUFSIZE - 1u));
+    return NULL;
+}
+
+_kernel_oserror *fsentry_get_handler(_kernel_swi_regs *r, void *pw)
+{
+    struct hostws *ws = WS_OF(pw);
+
+    {
+        _kernel_oserror *me = ensure_vmch(ws);
+        if (me != NULL) {
+            return me;
+        }
+    }
+
+    uint32_t h = (uint32_t)r->r[1];
+    uint32_t mem = (uint32_t)r->r[2];
+    uint32_t n = (uint32_t)r->r[3];
+    uint32_t ptr = (uint32_t)r->r[4];
+    uint32_t moved;
+    int idx = (int)h - 1;
+
+
+    if (idx < 0 || idx >= VMCH_MAX_OPEN) {
+        return &err_access;
+    }
+    moved = xfer(ws, h, ptr, mem, n, 0);
+    hptr[idx] = ptr + moved;
+    /* Buffered GetBytes has no exit registers (PRM 2-544), so the only
+     * way to report a failure is to return an error — and it must be
+     * reported.  Reading past the end of the file is NOT this case: the
+     * host zero-fills the tail and still delivers the full count, so a
+     * short `moved` means the guest buffer would not translate or the
+     * host refused the transfer, and the bytes the caller can see are not
+     * the file's.  Which of the two is in w_xfer_rc: an I/O error once
+     * came out as "transfer buffer not mapped at +0" (issue #6).  Saying nothing here
+     * once produced "0 bytes not transferred" over a buffer holding 252
+     * good bytes and 261892 stale ones. */
+    if (moved != n) {
+        return (ws->w_xfer_rc == RC_BADADDR) ? badaddr_at(ws, moved)
+                                             : rc_to_error(ws, ws->w_xfer_rc);
+    }
+    return NULL;
+}
+
+_kernel_oserror *fsentry_put_handler(_kernel_swi_regs *r, void *pw)
+{
+    struct hostws *ws = WS_OF(pw);
+
+    {
+        _kernel_oserror *me = ensure_vmch(ws);
+        if (me != NULL) {
+            return me;
+        }
+    }
+
+    uint32_t h = (uint32_t)r->r[1];
+    uint32_t mem = (uint32_t)r->r[2];
+    uint32_t n = (uint32_t)r->r[3];
+    uint32_t ptr = (uint32_t)r->r[4];
+    uint32_t moved;
+    int idx = (int)h - 1;
+
+
+    if (idx < 0 || idx >= VMCH_MAX_OPEN) {
+        return &err_access;
+    }
+    moved = xfer(ws, h, ptr, mem, n, 1);
+    hptr[idx] = ptr + moved;
+    if (hptr[idx] > hext[idx]) {
+        hext[idx] = hptr[idx];
+    }
+    if (moved != n) {           /* see fsentry_get_handler */
+        return (ws->w_xfer_rc == RC_BADADDR) ? badaddr_at(ws, moved)
+                                             : rc_to_error(ws, ws->w_xfer_rc);
+    }
+    return NULL;
+}
+
+_kernel_oserror *fsentry_args_handler(_kernel_swi_regs *r, void *pw)
+{
+    struct hostws *ws = WS_OF(pw);
+
+    {
+        _kernel_oserror *me = ensure_vmch(ws);
+        if (me != NULL) {
+            return me;
+        }
+    }
+
+    uint32_t h = (uint32_t)r->r[1];
+    int idx = (int)h - 1;
+
+
+    if (idx < 0 || idx >= VMCH_MAX_OPEN) {
+        return &err_access;
+    }
+
+    /* Reason numbers are FileSwitch's internal ones (LowFSI:212), not
+     * the OS_Args SWI numbers: flush arrives as 6, not 255. */
+    switch (r->r[0]) {
+    case 0:                            /* ReadPTR */
+        r->r[2] = (int)hptr[idx];
+        return NULL;
+    case 1:                            /* SetPTR: host fseek extends
+                                        * lazily, so just accept it */
+        hptr[idx] = (uint32_t)r->r[2];
+        if (hptr[idx] > hext[idx]) {
+            hext[idx] = hptr[idx];
+        }
+        return NULL;
+    case 2:                            /* ReadEXT */
+        r->r[2] = (int)hext[idx];
+        return NULL;
+    case 3: {                          /* SetEXT: real truncate/extend */
+        uint32_t ne = (uint32_t)r->r[2];
+        uint32_t rc;
+
+        req->cmd = C_SETSIZE;
+        req->handle = h;
+        req->arglen = 0;
+        REQW(0) = ne;
+        rc = vmch_go(ws);
+        if (rc != RC_OK) {
+            return rc_to_error(ws, rc);
+        }
+        hext[idx] = ne;
+        if (hptr[idx] > ne) {
+            hptr[idx] = ne;
+        }
+        return NULL;
+    }
+    case 4:                            /* ReadSize: allocated size */
+        r->r[2] = (int)((hext[idx] + 0xFFFu) & ~0xFFFu);
+        return NULL;
+    case 5:                            /* EOFCheck: -1 at EOF */
+        r->r[2] = (hptr[idx] >= hext[idx]) ? -1 : 0;
+        return NULL;
+    case 6:                            /* Flush: hand back load/exec */
+    case 9:                            /* ReadLoadExec */
+        r->r[2] = (int)hload[idx];
+        r->r[3] = (int)hexec[idx];
+        return NULL;
+    case 7:                            /* EnsureSize: no-op */
+    case 10:                           /* ImageStampIs: image FS only */
+        return NULL;
+    case 8:                            /* WriteZeroes: how FileSwitch grows
+                                        * a buffered file past its end.
+                                        * R2 offset, R3 count, both buffer
+                                        * multiples; the host writes them */
+        req->cmd = C_FS_ARGS;
+        req->handle = 0;
+        req->arglen = 0;
+        REQW(0) = 8;
+        REQW(1) = h;
+        REQW(2) = (uint32_t)r->r[2];
+        REQW(3) = (uint32_t)r->r[3];
+        {
+            uint32_t rc = vmch_go(ws);
+            uint32_t end = (uint32_t)r->r[2] + (uint32_t)r->r[3];
+
+            if (rc != RC_OK) {
+                return rc_to_error(ws, rc);
+            }
+            if (end > hext[idx]) {
+                hext[idx] = end;
+            }
+        }
+        return NULL;
+    default:                           /* 11 IOCtl */
+        return unsupported_reason(ws, "HostFS: FSEntry_Args ",
+                                  (uint32_t)r->r[0]);
+    }
+}
+
+_kernel_oserror *fsentry_close_handler(_kernel_swi_regs *r, void *pw)
+{
+    struct hostws *ws = WS_OF(pw);
+
+    {
+        _kernel_oserror *me = ensure_vmch(ws);
+        if (me != NULL) {
+            return me;
+        }
+    }
+
+    uint32_t rc = vmch_req_close(ws, (uint32_t)r->r[1]);
+    int idx = (int)r->r[1] - 1;
+
+    if (idx >= 0 && idx < VMCH_MAX_OPEN) {
+        hptr[idx] = hext[idx] = 0;
+    }
+    return (rc == RC_OK) ? NULL : rc_to_error(ws, rc);
+}
+
+_kernel_oserror *fsentry_file_handler(_kernel_swi_regs *r, void *pw)
+{
+    struct hostws *ws = WS_OF(pw);
+
+    {
+        _kernel_oserror *me = ensure_vmch(ws);
+        if (me != NULL) {
+            return me;
+        }
+    }
+
+    uint32_t reason = (uint32_t)r->r[0];
+    const char *name = (const char *)r->r[1];
+    uint32_t size, type, attr, cs_lo, cs_hi, rc, load, exec;
+
+
+    switch (reason) {
+    case 5:                            /* read catalogue info */
+    case 9:                            /* ...without length */
+        rc = info_of(ws, name, &size, &type, &attr, &cs_lo, &cs_hi,
+                     &load, &exec);
+        {
+            uint32_t obj = objtype_of(rc, type);
+
+            r->r[0] = (int)obj;
+            if (!obj) {
+                return NULL;
+            }
+            if (obj == 2) {
+                load = exec = 0;
+                size = 0;
+                attr = 3;
+            }
+            r->r[2] = (int)load;
+            r->r[3] = (int)exec;
+            r->r[4] = (int)size;
+            r->r[5] = (int)attr;
+        }
+        return NULL;
+
+    /*
+     * fsfile_Load (0xFF) and fsfile_Save (0) are retired: information
+     * word bits 20 and 19 tell FileSwitch to build *Load and *Save out
+     * of Open/GetBytes/PutBytes/Close instead.  Answered rather than
+     * deleted, so that if FileSwitch ever calls them anyway the failure
+     * is named instead of mysterious.
+     */
+    case 0xFF:                         /* load  */
+    case 0:                            /* save  */
+        return &err_retired;
+
+    case 10:                           /* read block size (OS_File 20):
+                                        * the buffer size is as natural a
+                                        * block as the host offers */
+        r->r[2] = HOSTFS_BUFSIZE;
+        return NULL;
+
+    case 8:                            /* create directory: the host makes
+                                        * it, and leaves one that exists */
+        rc = file_on_host(ws, r, name);
+        return (rc == RC_OK) ? NULL : rc_to_error(ws, rc);
+
+    case 7:                            /* create empty, of the type in R2 */
+        rc = file_on_host(ws, r, name);
+        if (rc != RC_OK) {
+            return rc_to_error(ws, rc);
+        }
+        r->r[0] = 1;
+        r->r[2] = r->r[3] = -1;
+        r->r[4] = 0;
+        r->r[5] = 3;
+        return NULL;
+
+    case 6:                            /* delete */
+        req->cmd = C_DELETE;
+        req->handle = 0;
+        if (!put_path(ws, name)) {
+            return &err_badpath;
+        }
+        rc = vmch_go(ws);
+        if (rc == RC_NOTFOUND) {
+            r->r[0] = 0;
+            return NULL;
+        }
+        if (rc != RC_OK) {
+            return rc_to_error(ws, rc);
+        }
+        r->r[0] = 1;
+        return NULL;
+
+    case 1:                            /* write catalogue info */
+    case 2:                            /* write load address */
+    case 3:                            /* write execution address */
+    case 4:                            /* write attributes */
+        /* These used to return success and do nothing, so *SetType
+         * appeared to work and changed nothing — and *Copy lost every
+         * type it was asked to preserve.  The host now applies them: a
+         * type is a rename (the type rides the host filename), a
+         * datestamp is utimes(), attributes are chmod(). */
+        rc = file_on_host(ws, r, name);
+        return (rc == RC_OK) ? NULL : rc_to_error(ws, rc);
+
+    default:
+        return unsupported_reason(ws, "HostFS: FSEntry_File ",
+                                  (uint32_t)r->r[0]);
+    }
+}
+
+/* The share's boot option, as FileCore keeps one per disc: 2 (*Run
+ * &.!Boot) when there is a $.!Boot, and 0 when there is not.  There is no
+ * disc record to hold another value, so *Opt 4 changes nothing. */
+static uint32_t boot_option(struct hostws *ws)
+{
+    uint32_t size, type, attr, cs_lo, cs_hi, load, exec;
+
+    if (info_of(ws, "$.!Boot", &size, &type, &attr, &cs_lo, &cs_hi,
+                &load, &exec) != RC_OK) {
+        return 0;
+    }
+    return 2;
+}
+
+_kernel_oserror *fsentry_func_handler(_kernel_swi_regs *r, void *pw)
+{
+    struct hostws *ws = WS_OF(pw);
+
+    {
+        _kernel_oserror *me = ensure_vmch(ws);
+        if (me != NULL) {
+            return me;
+        }
+    }
+
+    uint32_t off, want, buflen, n, done, load, exec, entlen, namelen;
+    uint8_t *buf, *src;
+    uint32_t rc;
+
+
+    switch (r->r[0]) {
+    case 0: case 1:                    /* *Dir / *Lib: FileSwitch stores
+                                        * the prefix; nothing to do */
+        return NULL;
+    case 8:                            /* rename: R1 old, R2 new */
+        /*
+         * PRM2 2-561: FSEntry_Func 8 is Rename.  This case used to be the
+         * disc-name call (which is Func 11), so *Rename wrote
+         * "<6>HostFS<2>" over the caller's new-pathname string and renamed
+         * nothing; FileSwitch then reported "Bad rename".  Its comment
+         * cited "PRM2 FSEntry_Func 8", which is the page for Rename.
+         */
+        req->cmd = C_RENAME;
+        req->handle = 0;
+        if (!put_two_paths(ws, (const char *)r->r[1], (const char *)r->r[2])) {
+            return &err_badpath;
+        }
+        rc = vmch_go(ws);
+        if (rc != RC_OK) {
+            return rc_to_error(ws, rc);
+        }
+        /* PRM2 2-568, on exit: "R1 = 0 if rename performed (≠0
+         * otherwise)", and a non-zero R1 makes FileSwitch report "Bad
+         * rename".  R1 still held the old pathname pointer, so every rename
+         * that succeeded on the host was reported to the user as failed. */
+        r->r[1] = 0;
+        return NULL;
+
+    case 10:                           /* boot filing system */
+        /*
+         * PRM2 2-573: perform the boot action.  The kernel asks for it at
+         * the end of start-up (OS_FSControl 15) when HostFS is the
+         * configured filing system and the machine is set to boot.  Do what
+         * FileCore does for boot option 2 (FileCore/s/FileCore60,
+         * DoOsFunBootup): "RUN &.!BOOT".  FileSwitch's URD defaults to $,
+         * so that is the share's own !Boot.  A share with no !Boot boots
+         * nothing, quietly, as option 0 would.
+         */
+        if (boot_option(ws) == 2) {
+            _kernel_swi_regs cli;
+
+            cli.r[0] = (int)"Run &.!Boot";
+            return swix(XOS_CLI, &cli, &cli);
+        }
+        return NULL;
+
+    case 11: {                         /* read disc name and boot option:
+                                        * <len><name><opt> at r2 (PRM2
+                                        * 2-576).  R2 is not validated by
+                                        * FileSwitch for this reason. */
+        const char *disc = DISC_NAME;
+        uint8_t *b = (uint8_t *)r->r[2];
+        uint32_t k = 0;
+
+        b[k++] = (uint8_t)DISC_NAME_LEN;
+        while (disc[k - 1]) {
+            b[k] = disc[k - 1];
+            k++;
+        }
+        b[k] = 2;                       /* boot option 2 (Run), cosmetic */
+        return NULL;
+    }
+
+    case 23: {                         /* CanonicaliseSpecialAndDisc */
+        /*
+         * PRM2 2-578.  Two phases: with R3/R4 zero, report the lengths
+         * the canonical forms need; with buffers, fill them.  HostFS has
+         * one disc and no special fields, so whatever the user typed, the
+         * canonical answer is no special field and the disc "HostFS".
+         * The buffers are FileSwitch's own, allocated from the lengths
+         * phase one returned, so they are sized and valid.
+         */
+        const char *disc = DISC_NAME;
+        uint32_t dlen = DISC_NAME_LEN;
+        char *dbuf = (char *)r->r[4];
+        uint32_t dsize = (uint32_t)r->r[6];
+        uint32_t k;
+
+        r->r[1] = 0;                    /* no special field ... */
+        r->r[3] = 0;                    /* ... so nothing overflows */
+        if (dbuf == NULL) {             /* phase 1: lengths, excluding NUL */
+            r->r[2] = 1;                /* non-zero: there is a disc name */
+            r->r[4] = (int)dlen;
+            return NULL;
+        }
+        for (k = 0; k < dlen && k + 1 < dsize; k++) {
+            dbuf[k] = disc[k];
+        }
+        if (dsize != 0) {
+            dbuf[k] = 0;
+        }
+        r->r[2] = (int)dbuf;
+        r->r[4] = (int)((dlen + 1 > dsize) ? (dlen + 1 - dsize) : 0);
+        return NULL;
+    }
+
+    case 24:                           /* ResolveWildcard */
+        /* PRM2 2-580: "If the filing system can not do a more efficient
+         * job than FileSwitch would ... return with R4 = -1".  We cannot:
+         * FileSwitch walks Func 14 and matches with RISC OS's own rules,
+         * which is exactly what should happen. */
+        r->r[4] = -1;
+        return NULL;
+
+    case 30:                           /* read free space: *Free */
+        req->cmd = C_FS_FUNC;
+        req->handle = 0;
+        REQW(0) = 30;
+        if (!put_path(ws, (const char *)r->r[1])) {
+            return &err_badpath;
+        }
+        rc = vmch_go(ws);
+        if (rc != RC_OK) {
+            return rc_to_error(ws, rc);
+        }
+        if (vmch_arglen(ws) != 12u) {
+            return &err_nodev;
+        }
+        r->r[0] = (int)REQW(0);         /* free space */
+        r->r[1] = (int)REQW(1);         /* biggest object creatable */
+        r->r[2] = (int)REQW(2);         /* disc size */
+        return NULL;
+
+    case 35:                           /* read free space in 64 bits:
+                                        * OS_FSControl 55, which the Free
+                                        * module's window asks first */
+        req->cmd = C_FS_FUNC;
+        req->handle = 0;
+        REQW(0) = 35;
+        if (!put_path(ws, (const char *)r->r[1])) {
+            return &err_badpath;
+        }
+        rc = vmch_go(ws);
+        if (rc != RC_OK) {
+            return rc_to_error(ws, rc);
+        }
+        if (vmch_arglen(ws) != 20u) {
+            return &err_nodev;
+        }
+        r->r[0] = (int)REQW(0);         /* free space, low word */
+        r->r[1] = (int)REQW(1);         /* free space, high word */
+        r->r[2] = (int)REQW(2);         /* biggest object creatable */
+        r->r[3] = (int)REQW(3);         /* disc size, low word */
+        r->r[4] = (int)REQW(4);         /* disc size, high word */
+        return NULL;
+
+    case 16:                           /* shutdown */
+    case 17:                           /* print banner */
+    case 28:                           /* WriteBootOption: no-op */
+    case 32:                           /* StampImage: no-op */
+        return NULL;
+
+    case 27:                           /* ReadBootOption: 2 (Run) when
+                                        * the share has a !Boot, else 0.
+                                        * Never an error (SimpleFS) */
+        r->r[2] = (int)boot_option(ws);
+        return NULL;
+
+    case 14:                           /* names only           GBPB 9  */
+    case 15:                           /* names + info         GBPB 10 */
+    case 19: {                         /* + SIN and datestamp  GBPB 11 */
+        /*
+         * One directory, three record layouts (PRM2 2-572, 2-574, 2-576).
+         * All three are needed: Func 24 returning R4 = -1 hands wildcards
+         * to FileSwitch, which resolves them with Func 14 — so 14 answering
+         * "unsupported", as it used to, made every wildcarded *Cat fail the
+         * moment info-word bit 23 was set.  19 is what OS_GBPB 11 reaches.
+         */
+        uint32_t reason = (uint32_t)r->r[0];
+        uint32_t more;
+
+        off = (uint32_t)r->r[4];
+        want = (uint32_t)r->r[3];
+        buf = (uint8_t *)r->r[2];
+        buflen = (uint32_t)r->r[5];
+
+        /* One page of the directory, from the continuation index `off`.
+         * The host sorts the whole directory and returns as many entries
+         * from `off` as fit in one reply, and says in the handle whether
+         * more remain: a directory over 63 entries used to overflow the
+         * single reply and come back "directory too big" (issue #8). */
+        req->cmd = C_CAT;
+        req->handle = off;
+        if (!put_path(ws, (const char *)r->r[1])) {
+            return &err_badpath;
+        }
+        rc = vmch_go(ws);
+        if (rc != RC_OK) {
+            return rc_to_error(ws, rc);
+        }
+        more = req->handle;            /* entries left after this page */
+        n = REQW(0);                   /* the host says how many entries it
+                                        * packed: avoids a runtime divide by
+                                        * the non-power-of-two entry size,
+                                        * which the module cannot link */
+        if (n > VMCH_CAT_PER_PAGE) {
+            n = VMCH_CAT_PER_PAGE;
+        }
+        src = req->data;
+        for (uint32_t i = 0; i < n; i++) {
+            struct catent *e = &catents[i];
+            uint8_t *en = src + i * VMCH_CAT_ENTRY;
+            /* Metadata first, then the name at +20 (issue #16): the fixed
+             * fields stay put however long the name is. */
+            e->load = ((uint32_t)en[0]) | ((uint32_t)en[1] << 8)
+                    | ((uint32_t)en[2] << 16) | ((uint32_t)en[3] << 24);
+            e->exec = ((uint32_t)en[4]) | ((uint32_t)en[5] << 8)
+                    | ((uint32_t)en[6] << 16) | ((uint32_t)en[7] << 24);
+            e->type = ((uint32_t)en[8]) | ((uint32_t)en[9] << 8)
+                    | ((uint32_t)en[10] << 16) | ((uint32_t)en[11] << 24);
+            e->len = ((uint32_t)en[12]) | ((uint32_t)en[13] << 8)
+                   | ((uint32_t)en[14] << 16) | ((uint32_t)en[15] << 24);
+            e->attr = ((uint32_t)en[16]) | ((uint32_t)en[17] << 8)
+                    | ((uint32_t)en[18] << 16) | ((uint32_t)en[19] << 24);
+            for (int k = 0; k < VMCH_MAX_NAME - 1; k++) {
+                e->name[k] = en[20 + k];
+                if (!en[20 + k]) {
+                    break;
+                }
+            }
+            e->name[VMCH_MAX_NAME - 1] = 0;
+        }
+
+        /* Fill the caller's buffer from this page, never overflowing it and
+         * counting only whole records.  `li` walks the page; the absolute
+         * index the guest continues from is off + li. */
+        done = 0;
+        {
+        uint32_t li = 0;
+        while (li < n && done < want) {
+            struct catent *e = &catents[li];
+
+            namelen = 0;
+            while (e->name[namelen]) {
+                namelen++;
+            }
+            if (reason == 14) {
+                entlen = namelen + 1;                   /* packed, no align */
+            } else if (reason == 15) {
+                entlen = 20 + ((namelen + 1 + 3) & ~3u);
+            } else {
+                entlen = (29 + namelen + 1 + 3) & ~3u;  /* whole record aligned */
+            }
+            if (entlen > buflen) {
+                break;
+            }
+
+            if (reason == 14) {
+                for (uint32_t k = 0; k <= namelen; k++) {
+                    buf[k] = (uint8_t)e->name[k];
+                }
+            } else {
+                uint32_t nameat = (reason == 15) ? 20u : 29u;
+                uint32_t *w = (uint32_t *)buf;
+
+                if (e->type == VMCH_TYPE_DIR) {
+                    load = exec = 0;    /* directories carry neither */
+                    e->len = 0;
+                    e->attr = 3;
+                } else {
+                    load = e->load;
+                    exec = e->exec;
+                }
+                w[0] = load;
+                w[1] = exec;
+                w[2] = e->len;
+                w[3] = e->attr;
+                w[4] = (e->type == VMCH_TYPE_DIR) ? 2 : 1;   /* object type, not the
+                                                  * filetype — which rides
+                                                  * in load — or files read
+                                                  * as directories (DWR/) */
+                if (reason == 19) {
+                    w[5] = 0;                   /* SIN: internal, unused */
+                    /* the 5-byte instant, little-endian: exec holds its
+                     * low 32 bits and load's low byte the top 8 — built
+                     * bytewise so no 64-bit arithmetic is needed */
+                    buf[24] = (uint8_t)exec;
+                    buf[25] = (uint8_t)(exec >> 8);
+                    buf[26] = (uint8_t)(exec >> 16);
+                    buf[27] = (uint8_t)(exec >> 24);
+                    buf[28] = (uint8_t)load;
+                }
+                for (uint32_t k = nameat; k < entlen; k++) {
+                    uint32_t c = k - nameat;
+                    buf[k] = (c <= namelen) ? (uint8_t)e->name[c] : 0;
+                }
+            }
+            buf += entlen;
+            buflen -= entlen;
+            li++;
+            done++;
+        }
+        r->r[3] = (int)done;
+        if (li < n) {
+            r->r[4] = (int)(off + li);      /* stopped mid-page: resume here */
+        } else {
+            r->r[4] = more ? (int)(off + n) : -1;   /* page done; more? */
+        }
+        }
+        return NULL;
+    }
+
+    default:
+        return unsupported_reason(ws, "HostFS: FSEntry_Func ",
+                                  (uint32_t)r->r[0]);
+    }
+}
+
+/* ---- module lifecycle ---------------------------------------------- */
+
+
+/* The filing system information block and its information word are in
+ * s.head, with the reasons for each bit: every word in the block is an
+ * offset from the module base, so it registers the same from ROM or RMA.
+ * hostfs_register() hands it to OS_FSControl 12. */
+
+/* Give the workspace back and forget it.  Safe to call on a half-built
+ * workspace: nothing in it needs undoing but the claim. */
+static void release_workspace(void *pw)
+{
+    _kernel_swi_regs r;
+
+    if (WS_OF(pw) == NULL) {
+        return;
+    }
+    r.r[0] = 7;                          /* OS_Module 7: free, block in R2 */
+    r.r[2] = (int)WS_OF(pw);
+    (void)swix(XOS_Module, &r, &r);
+    WS_OF(pw) = NULL;
+}
+
+_kernel_oserror *hostfs_init(const char *cmd_tail, int podule_base, void *pw)
+{
+    _kernel_swi_regs r;
+    _kernel_oserror *e;
+    struct hostws *ws;
+    uint32_t i;
+
+    (void)cmd_tail;
+    (void)podule_base;
+
+    /* The workspace first: it is where every later write goes.  OS_Module 6
+     * takes the size in R3 and returns the block in R2 (Kernel/s/ModHand,
+     * RMAClaim_Chunk) — a size left in R2 claims whatever R3 held. */
+    r.r[0] = 6;
+    r.r[3] = (int)sizeof(struct hostws);
+    e = swix(XOS_Module, &r, &r);
+    if (e != NULL) {
+        return e;
+    }
+    ws = (struct hostws *)r.r[2];
+    for (i = 0; i < sizeof(struct hostws); i++) {
+        ((uint8_t *)ws)[i] = 0;          /* every initial value is zero */
+    }
+    WS_OF(pw) = ws;
+
+    /* page-align the request block: it is exactly one page, so one
+     * logical->physical translation covers every byte the device reads */
+    req = (struct vmreq *)(((uint32_t)reqstore + 4095u) & ~4095u);
+
+    /* The doorbell is mapped on first use (see ensure_vmch): mapping from
+     * init fails, because the IO area is off-limits mid-load.  From the ROM
+     * chain that laziness is load-bearing — init runs even earlier. */
+
+    e = hostfs_register(pw);             /* FileSwitch's R12 for our entries */
+    if (e != NULL) {
+        release_workspace(pw);           /* refuse, and leave nothing behind */
+        return e;                        /* loud: never register silently */
+    }
+
+    registered = 1;
+
+    /* Free space for *ShowFree.  No Free module is no reason to refuse. */
+    (void)hostfs_free_register(ws, 0);
+
+    /* The clock and the CMOS are seen to once start-up is over
+     * (hostfs_startup); no callback is no reason to refuse either. */
+    (void)hostfs_cmos_hooks(pw, CMOS_CALLBACK_ADD);
+    return NULL;
+}
+
+/*
+ * Set the RISC OS clock from the host's.
+ *
+ * A Pi has no real-time clock: RISC OS takes the time from the network
+ * (NetTime), and a machine with no network starts at 1 January 1970 and
+ * datestamps everything it writes from there.  The doorbell's TIME request
+ * answers with the host's UTC as centiseconds since 1900 — the RISC OS
+ * 5-byte time, in the low five bytes — and OS_Word 15,5 writes all of the
+ * clock from exactly that (Kernel/s/PMF/osword, OsWord0F_5byte).  One
+ * request and one kernel call: no clock chip is emulated for it.
+ *
+ * On success `when` holds the time that was set.
+ */
+static _kernel_oserror *set_clock_from_host(struct hostws *ws,
+                                            uint8_t *when)
+{
+    _kernel_swi_regs r;
+    _kernel_oserror *e;
+    uint8_t block[6];
+    uint32_t i, rc;
+
+    e = ensure_vmch(ws);
+    if (e != NULL) {
+        return e;
+    }
+    req->cmd = C_TIME;
+    req->handle = 0;
+    req->arglen = 0;
+    rc = vmch_go(ws);
+    if (rc != RC_OK) {
+        return rc_to_error(ws, rc);       /* an emulator without TIME says so */
+    }
+    if (vmch_arglen(ws) != 8u) {
+        return &err_nodev;
+    }
+    block[0] = 5;                        /* OS_Word 15,5: 5-byte UTC time */
+    for (i = 0; i < 5u; i++) {
+        block[1 + i] = req->data[i];
+        when[i] = req->data[i];
+    }
+    r.r[0] = 15;
+    r.r[1] = (int)block;
+    return swix(XOS_Word, &r, &r);
+}
+
+/*
+ * The start-up callback (s.head, StartupCallBack): once, as soon as the
+ * doorbell can be mapped.
+ *
+ * The clock first, before the boot sequence writes anything it would stamp.
+ *
+ * Then the CMOS: keep it on the share when HostFS is the configured filing
+ * system and the share holds $.CMOS of type Configuration (or DOS, as
+ * SDCMOS also accepts): after that, every CMOS write runs *SaveCMOS
+ * HostFS:$.CMOS (s.head, MyByteV).  A share that is not the boot disc is
+ * never written to.
+ */
+void hostfs_startup(void *pw)
+{
+    struct hostws *ws = WS_OF(pw);
+    _kernel_swi_regs r;
+    uint8_t when[5];
+
+    if (ws == NULL) {
+        return;
+    }
+    (void)set_clock_from_host(ws, when);  /* no clock is no reason to stop */
+    if (ws->w_cmos_saving) {
+        return;
+    }
+    r.r[0] = 161;                        /* OS_Byte 161: read CMOS */
+    r.r[1] = 5;                          /* FileLangCMOS: *Configure FileSystem */
+    if (swix(XOS_Byte, &r, &r) != NULL || r.r[2] != 220) {
+        return;
+    }
+    r.r[0] = 23;                         /* OS_File 23: info with type */
+    r.r[1] = (int)"HostFS:$.CMOS";
+    if (swix(XOS_File, &r, &r) != NULL || r.r[0] != 1
+        || (r.r[6] != 0xFF2 && r.r[6] != 0xFE4)) {
+        return;
+    }
+    if (hostfs_cmos_hooks(pw, CMOS_BYTEV_CLAIM) == NULL) {
+        ws->w_cmos_saving = 1;
+    }
+}
+
+_kernel_oserror *hostfs_final(int fatal, int podule_base, void *pw)
+{
+    struct hostws *ws = WS_OF(pw);
+
+    (void)fatal;
+    (void)podule_base;
+    if (ws == NULL) {
+        return NULL;
+    }
+    (void)hostfs_cmos_hooks(pw, CMOS_CALLBACK_REMOVE);
+    if (ws->w_cmos_saving) {
+        (void)hostfs_cmos_hooks(pw, CMOS_BYTEV_RELEASE);
+        ws->w_cmos_saving = 0;
+    }
+    if (registered) {
+        _kernel_swi_regs r;
+        uint32_t h;
+
+        /* Hand back any host descriptors the device still holds — only if
+         * the doorbell was ever mapped.  Killed unused, vmch is NULL, and
+         * ringing it would write near address zero. */
+        if (vmch != NULL) {
+            for (h = 1; h <= VMCH_MAX_OPEN; h++) {
+                (void)vmch_req_close(ws, h);
+            }
+        }
+        (void)hostfs_free_register(ws, 1);
+        r.r[0] = 16;                     /* FSControl_RemoveFS, by name */
+        r.r[1] = (int)DISC_NAME;
+        (void)swix(XOS_FSControl, &r, &r);
+        registered = 0;
+    }
+    release_workspace(pw);
+    return NULL;
+}
+
+/* ---- *commands ----------------------------------------------------- */
+
+static void out_str(const char *text)
+{
+    _kernel_swi_regs r;
+
+    r.r[0] = (int)text;
+    (void)swix(XOS_Write0, &r, &r);
+}
+
+static void out_nl(void)
+{
+    _kernel_swi_regs r;
+
+    (void)swix(XOS_NewLine, &r, &r);
+}
+
+static void out_hex(uint32_t v)
+{
+    char b[9];
+    int k;
+
+    for (k = 7; k >= 0; k--) {
+        uint32_t d = v & 15u;
+
+        b[k] = (char)(d < 10u ? '0' + d : 'A' + d - 10u);
+        v >>= 4;
+    }
+    b[8] = 0;
+    out_str(b);
+}
+
+static void out_dec(uint32_t v)
+{
+    char b[11];
+
+    (void)str_dec(b, v);
+    out_str(b);
+}
+
+static void out_probe(const char *label, _kernel_oserror *e)
+{
+    out_str(label);
+    if (e != NULL) {
+        out_str(" error ");
+        out_hex((uint32_t)e->errnum);
+        out_str(" ");
+        out_str(e->errmess);
+    }
+}
+
+_kernel_oserror *hostfs_commands(const char *arg_string, int argc,
+                                 int cmd_no, void *pw)
+{
+    struct hostws *ws = WS_OF(pw);
+    _kernel_swi_regs r;
+    _kernel_oserror *e;
+
+    (void)arg_string;
+    (void)argc;
+
+    /* cmd_no is the command's position in head.s's table: 0 = HostFSPing,
+     * 1 = HostFSStatus, 2 = HostFSTime.  Keep the two in step. */
+    if (cmd_no == 2) {                   /* *HostFSTime */
+        uint8_t when[5];
+        char text[64];
+
+        e = set_clock_from_host(ws, when);
+        if (e != NULL) {
+            return e;
+        }
+        /* Shown as the territory shows a time: in its zone, which is UTC
+         * only while none is configured, so the text claims no zone. */
+        out_str("HostFS: clock set from the host, ");
+        r.r[0] = (int)when;              /* OS_ConvertStandardDateAndTime */
+        r.r[1] = (int)text;
+        r.r[2] = (int)sizeof text;
+        if (swix(XOS_ConvertStandardDateAndTime, &r, &r) == NULL) {
+            out_str(text);
+        }
+        out_nl();
+        return NULL;
+    }
+
+    if (cmd_no == 1) {                   /* *HostFSStatus */
+        uint32_t mbase = 0, msize = 0, w = (uint32_t)(unsigned long)ws;
+
+        r.r[0] = 18;                     /* OS_Module 18: LookupName */
+        r.r[1] = (int)"HostFS";
+        e = swix(XOS_Module, &r, &r);
+        if (e == NULL) {
+            mbase = (uint32_t)r.r[3];
+            msize = *(uint32_t *)(mbase - 4);   /* the size word before it */
+        }
+        out_probe("OS_Module 18:", e);
+        out_str(" image ");
+        out_hex(mbase);
+        out_str("..");
+        out_hex(mbase + msize);
+        out_nl();
+
+        /* The one fact R1 turns on: the workspace is a separate RMA block,
+         * and nothing this module writes is inside its image. */
+        out_str("workspace ");
+        out_hex(w);
+        out_str(" (");
+        out_dec(sizeof(struct hostws));
+        out_str(" bytes) ");
+        out_str((w >= mbase && w < mbase + msize) ? "INSIDE THE IMAGE"
+                                                   : "outside the image");
+        out_str(", private word ");
+        out_hex((uint32_t)(unsigned long)pw);
+        out_nl();
+
+        out_str("vmch ");
+        out_hex((uint32_t)(unsigned long)vmch);
+        out_str(" magic ");
+        out_hex(vmch ? vmch_reg(VMCH_MAGIC / 4) : 0);
+        out_str(" features ");
+        out_hex(vmch ? vmch_reg(VMCH_FEATURES / 4) : 0);
+        out_str(" requests ");
+        out_dec(ws->w_seq);
+        out_str(" registered ");
+        out_dec((uint32_t)registered);
+        out_nl();
+        out_str(ws->w_cmos_saving ? "CMOS is saved to HostFS:$.CMOS"
+                                  : "CMOS is not saved to the share");
+        out_nl();
+
+        r.r[0] = 13;                     /* FSControl_LookupFS, by name */
+        r.r[1] = (int)"HostFS";
+        e = swix(XOS_FSControl, &r, &r);
+        out_probe("FSControl 13:", e);
+        if (e == NULL) {
+            out_str(" R1 ");
+            out_hex((uint32_t)r.r[1]);
+            out_str(" R2 ");
+            out_hex((uint32_t)r.r[2]);
+        }
+        out_nl();
+        return NULL;
+    }
+
+    if (cmd_no != 0) {                   /* only HostFSPing besides */
+        return &err_unsupported;
+    }
+
+    {
+        _kernel_oserror *me = ensure_vmch(ws);
+        if (me != NULL) {
+            return me;
+        }
+    }
+    req->cmd = C_PING;
+    req->handle = 0;
+    req->arglen = 4;
+    req->data[0] = 'P';
+    req->data[1] = 'N';
+    req->data[2] = 'G';
+    req->data[3] = '!';
+    if (vmch_go(ws) != RC_OK || vmch_arglen(ws) != 4) {
+        return &err_nodev;
+    }
+    return NULL;
+}

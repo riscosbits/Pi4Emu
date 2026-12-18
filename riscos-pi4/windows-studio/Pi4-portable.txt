@@ -1,0 +1,27 @@
+Pi 4 for Windows x64
+RISC OS 5.31 development system
+
+Extract the complete ZIP to a new writable folder. Keep the files together.
+Do not extract it over an existing installation or run it from inside a ZIP.
+
+Run Pi4.exe. Choose Start Pi 4. The first check of the original 2 GB
+card.img can take a little while. The image is used read-only.
+
+If the matching image is missing, the launcher asks for it. You can also
+place a copy named card.img next to Pi4.exe or use Advanced to locate it.
+The original Desktop\Pi 4 Emu folder is recognised automatically.
+The base image is not included. An arbitrary Pi SD image cannot replace it.
+Required image SHA-256
+ea3ab005e2f13b99036b21b1ab4d45d05c68fb2febbdb64b651cb018129783e0
+
+This kit starts with a separate, clean SD overlay in State and an empty
+HostFS-531. Your normal installation and its saved data stay separate.
+Use ROMs and storage for SD backups. Shut down RISC OS before closing the
+emulator. Save a copy of HostFS separately. See Pi4-Studio.html for help.
+
+Keep Pi4-portable.txt alongside Pi4.exe. The launcher uses this marker
+to select the portable SD layout. No administrator rights are required.
+
+The development ROM and its notices are in Pi4-531. Emulator licences are
+in Pi4-Studio. The source kit and checksums are included. This is a local
+test build. Check all applicable licences before sharing it.
