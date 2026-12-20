@@ -40,3 +40,5 @@ hostnet_callback:
     bl      hostnet_c_callback
     ldmfd   sp!, {r0-r9, lr}
     mov     pc, lr
+
+    .include "recv-pages.s"

@@ -14,6 +14,9 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
+#ifdef CONFIG_DX11
+#include "ui/dx11.h"
+#endif
 #include "trace.h"
 
 /* DMA CS Control and Status bits */
@@ -127,6 +130,13 @@ static bool bcm2835_dma_copy_rect(AddressSpace *as, BCM2835DMAChan *ch,
 
             memmove(to + off, from + off, width);
         }
+#ifdef CONFIG_DX11
+        /* Guest RAM remains authoritative, including overlapping copies.
+         * Only publish geometry. The UI never dereferences these addresses. */
+        if ((uint64_t)width * rows >= 128 * KiB && from != to) {
+            dx11_note_copy((uintptr_t)from, (uintptr_t)to, width, rows, step);
+        }
+#endif
         ch->source_ad += (rows - 1) * pitch + width;
         ch->dest_ad += (rows - 1) * pitch + width;
         ch->txfr_len = 0;

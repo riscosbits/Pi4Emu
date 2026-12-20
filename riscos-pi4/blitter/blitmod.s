@@ -64,6 +64,12 @@
     .equ    BLIT_CLIPX1,  0x54
     .equ    BLIT_CLIPY1,  0x58
     .equ    BLIT_BPP,     0x5C
+    .equ    BLIT_FEATURES,0x08
+    .equ    BLIT_MASK,    0x60
+    .equ    BLIT_MSTRIDE, 0x64
+    .equ    BLIT_MASKBPP, 0x68
+    .equ    BLIT_TRANS,   0x6C
+    .equ    F_COMPOSITE,  0x20
     .equ    OP_SPRITE,    3
     .equ    F_SRC_VIRT,   2
     .equ    F_BOTTOM_UP,  4
@@ -131,7 +137,7 @@ base:
 title:
     .asciz  "GVFill"
 help:
-    .asciz  "GVFill\t1.03 (13 Sep 2026) fill and sprite plot, 8/16/32bpp, cache keyed to the screen"
+    .asciz  "GVFill\t1.04 (20 Dec 2026) fill, sprite plot, 32bpp masks and alpha blending"
     .balign 4
 modflags:
     .word   1                       @ 32-bit compatible
@@ -569,15 +575,11 @@ sv_handler:
     LDR     r8, [r2, #spImage]
     LDR     r9, [r2, #spTrans]
     TEQ     r8, r9
-    BNE     sv_pass                 @ masked
+    TEQEQ   r5, #0
+    BNE     sv_check_comp
     LDR     r7, [r2, #spMode]
-    MOV     r7, r7, ASR #27         @ sprite type, kept in a preserved
-                                    @ register: the SWIs below leave
-                                    @ r4-r11 alone, and it is compared
-                                    @ against the screen's own format
-                                    @ once the VDU constants are in
-    TEQ     r5, #0                  @ GCOL action: store only
-    BNE     sv_pass
+    MOV     r7, r7, ASR #27
+sv_check_left:
     LDR     r8, [r2, #spLBit]
     TEQ     r8, #0
     BNE     sv_pass                 @ left-hand wastage
@@ -716,6 +718,11 @@ sv_nopal:
     SUB     r11, r8, r11
     STR     r11, [r10, #BLIT_CLIPY1]
 
+    LDR     r0, [sp, #20]           @ original R5, before geometry
+    TST     r0, #0xFF00
+    TSTEQ   r0, #8
+    BNE     sv_setup_comp
+sv_submit:
     STR     r11, [r10, #BLIT_GO]
     LDR     r11, [r10, #BLIT_GO]
     TEQ     r11, #0
@@ -976,3 +983,74 @@ sp_out:
     LDMFD   sp!, {r0-r8, pc}
 
     .ltorg
+
+@ Only plain, pointer-based type 6 stores. Bit 3 enables the mask,
+@ bit 4 suppresses translation, bits 8..15 specify translucency.
+@ Reject translation tables, extension flags and all other GCOL actions.
+sv_check_comp:
+    TEQ     r7, #0
+    BNE     sv_pass
+    BIC     r11, r5, #0xFF00
+    TEQ     r11, #0
+    TEQNE   r11, #8
+    TEQNE   r11, #24
+    BNE     sv_pass
+    LDR     r7, [r2, #spMode]
+    UBFX    r7, r7, #27, #4
+    TEQ     r7, #6
+    TEQEQ   r8, #44
+    LDREQ   r11, [r2, #spRBit]
+    TEQEQ   r11, #31
+    BNE     sv_pass
+    LDR     r10, [r2, #spWidth]
+    LDR     r11, [r2, #spHeight]
+    CMP     r10, #16384
+    CMPLO   r11, #16384
+    BHS     sv_pass
+    ADD     r10, r10, #1
+    ADD     r11, r11, #1
+    MUL     r0, r10, r11
+    ADD     r0, r8, r0, LSL #2      @ first byte beyond image
+    LDR     r11, [r2]               @ spNext
+    CMP     r11, r0
+    BLO     sv_pass
+    ADDS    r11, r2, r11
+    BCS     sv_pass
+    TST     r5, #8
+    BEQ     sv_check_left           @ ignore even a present mask
+    TEQ     r9, r0                  @ require a separate, adjacent plane
+    BNE     sv_pass
+    B       sv_check_left
+
+@ r5,r7 = image dimensions. A feature check keeps this module usable
+@ on an old emulator. No command takes effect until BLIT_GO is written.
+sv_setup_comp:
+    LDR     r11, [r10, #BLIT_FEATURES]
+    TST     r11, #F_COMPOSITE
+    BEQ     sv_pass
+    MOV     r11, r0, LSR #8
+    STR     r11, [r10, #BLIT_TRANS]
+    MOV     r4, #0                  @ no mask, uniform blend only
+    TST     r0, #8
+    BEQ     sv_comp_flags
+    LDR     r1, [r2, #spMode]
+    TST     r1, #0x80000000
+    MOVEQ   r4, #1
+    MOVNE   r4, #8
+    MUL     r3, r4, r5
+    ADD     r3, r3, #31
+    MOV     r3, r3, LSR #5
+    MOV     r3, r3, LSL #2          @ mask rows rounded to whole words
+    LDR     r8, [r2, #spTrans]
+    MLA     r9, r3, r7, r8
+    LDR     r11, [r2]
+    CMP     r9, r11
+    BHI     sv_pass
+    ADD     r8, r8, r2
+    STR     r8, [r10, #BLIT_MASK]
+    STR     r3, [r10, #BLIT_MSTRIDE]
+sv_comp_flags:
+    STR     r4, [r10, #BLIT_MASKBPP]
+    MOV     r11, #(F_SRC_VIRT + F_COMPOSITE)
+    STR     r11, [r10, #BLIT_FLAGS]
+    B       sv_submit

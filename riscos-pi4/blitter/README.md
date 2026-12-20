@@ -22,7 +22,7 @@ shortest byte pattern it repeats at — one byte for an 8bpp plain
 colour, so the device memsets — which also keeps odd widths fillable
 (the device refuses a width the pattern does not divide).
 
-**Sprites — pointed at, unmasked, the screen's own pixel format, and
+**Sprites — pointed at, the screen's own pixel format, and
 only while output is the screen.**  `OS_ReadVduVariables` answers for
 whatever VDU output is current, and a boot's first plots go into a
 sprite — so the six mode constants are cached only while output is the
@@ -42,11 +42,19 @@ translation table is allowed through only where it has nothing to say
 an 8bpp screen — are passed to SpriteExtend, which really converts
 them.
 
-Masked sprites are **not** taken.  The mask merge was implemented,
-loaded, and drew the desktop wrong — windows in the wrong place, content
-showing through where it should have been covered — and was backed out
-whole.  Masked plots are declined until the plot-action semantics are
-understood; see below.
+**GVFill 1.04 on a 32bpp screen** handles unscaled type 6 sprites with
+a separate one-bit mask or eight-bit alpha plane and constant translucency.
+It tests OS_SpriteOp 564's action bit 3 before applying any mask. A
+plain store ignores the mask even when the sprite contains one. This
+distinction matters when redrawing opaque window contents. The accelerated
+composite cases require R7 zero and a standard 44-byte sprite header.
+Other layouts and translation tables go through SpriteExtend.
+
+The device advertises composite support in feature bit 5. GVFill checks
+it before submission. The host reads both clipped planes before changing
+any pixels, so a failed read can safely fall back to SpriteExtend. Alpha
+bytes use the range 0 to 256 after expansion, and each colour contribution
+is truncated independently. Zero mask values leave all four bytes alone.
 
 Packed sources (1/2/4/8bpp through a wide colour table) are implemented
 host-side but not currently reached; see below.

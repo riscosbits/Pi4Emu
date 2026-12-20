@@ -88,8 +88,10 @@ static volatile uint32_t *hn_base;   /* from OS_Memory 13, at init */
 #define HN_RC_NOSOCKETS 4
 #define HN_RC_RETRY     5    /* would block, and the guest is the one that waits */
 
-/* Which SWI is Select; it is the one call that is not a plain forward. */
+#define HN_SWI_RECV     5
 #define HN_SWI_SELECT   17
+
+extern void hostnet_prepare_recv(unsigned fd, unsigned address, unsigned len);
 
 /*
  * volatile, and not as a formality: the host writes into this block
@@ -346,6 +348,11 @@ static _kernel_oserror *hn_call(uint32_t swi, unsigned *regs)
         return hn_select(regs);
     }
 
+    /* The host cannot fault in a missing application page after recv has
+     * already consumed the bytes. Prepare once, outside the retry loop. */
+    if (swi == HN_SWI_RECV) {
+        hostnet_prepare_recv(regs[0], regs[1], regs[2]);
+    }
     e = hn_wait_ring(swi, regs, &rc);
     if (e) {
         return e;

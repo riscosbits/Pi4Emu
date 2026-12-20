@@ -48,6 +48,10 @@ typedef struct Dx11FbView {
  */
 int dx11_glue_fb_view(Dx11FbView *out);
 
+/* Optional 2D DMA hint, from the emulation thread. Width and pitch in bytes. */
+void dx11_note_copy(uintptr_t src, uintptr_t dst, unsigned width,
+                    unsigned rows, unsigned pitch);
+
 /*
  * Screen damage: a word set on the vCPU thread by the riscos-blitter
  * whenever a blit lands, taken and cleared here.  Declared in this

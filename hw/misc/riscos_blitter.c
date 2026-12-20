@@ -234,7 +234,13 @@ static uint32_t blit_fill(RISCOSBlitterState *s)
      */
     blit_span(s, s->dstride, &lo, &span);
     host = blit_map(dest + lo, span, &mapped);
-    if (host) {
+    if (host && solid && span == (uint64_t)s->width * s->height &&
+        (s->height == 1 || s->dstride == (int64_t)s->width ||
+         s->dstride == -(int64_t)s->width)) {
+        /* No padding between rows, including bottom-up clears. */
+        memset(host, pat[0], span);
+        blit_unmap(host, mapped);
+    } else if (host) {
         uint8_t *rowpat = NULL;         /* built on first unsolid row */
 
         for (uint32_t y = 0; y < s->height; y++) {
@@ -601,6 +607,104 @@ static void blit_expand(uint8_t *dst, const uint8_t *src, const uint32_t *tab,
     }
 }
 
+/* SpriteExtend truncates each contribution separately. Keep the two
+ * outer channels in independent 16-bit lanes. */
+static inline uint32_t blit_weight(uint32_t rgb, unsigned a)
+{
+    return ((((rgb & 0xff00ff) * a) >> 8) & 0xff00ff) |
+           ((((rgb & 0x00ff00) * a) >> 8) & 0x00ff00);
+}
+
+static void blit_blend(uint8_t *dst, const uint8_t *src, const uint8_t *mask,
+                       unsigned depth, unsigned bit, unsigned w, unsigned t)
+{
+    if (depth == 1 && !t) {
+        blit_merge(dst, src, mask, bit, w, 4);
+        return;
+    }
+    for (unsigned i = 0; i < w; i++, src += 4, dst += 4) {
+        unsigned a = 256 - t;
+
+        if (depth == 8) {
+            unsigned m = mask[i];
+
+            if (!m) {
+                continue;
+            }
+            a = ((m + (m >> 7)) * a) >> 8;
+        } else if (depth == 1 && !(mask[(bit + i) >> 3] &
+                                    (1u << ((bit + i) & 7)))) {
+            continue;
+        }
+        stl_le_p(dst, blit_weight(ldl_le_p(src), a) +
+                      blit_weight(ldl_le_p(dst), 256 - a));
+    }
+}
+
+static uint32_t blit_composite(RISCOSBlitterState *s, BlitSrcWin *win,
+                               uint64_t addr, uint64_t span, uint32_t pitch,
+                               unsigned x, unsigned y, unsigned w, unsigned h)
+{
+    unsigned depth = s->srcbpp, bit = 0, off = 0, len = 0;
+    uint8_t *buf, *dst;
+    hwaddr mapped;
+
+    if (s->flags != (BLIT_F_SRC_VIRT | BLIT_F_COMPOSITE) ||
+        s->table > 255 || s->sstride != s->width * 4 ||
+        (uint64_t)s->src + (uint64_t)s->height * s->sstride > (1ULL << 32)) {
+        return BLIT_RC_BADGEOM;
+    }
+    if (depth == 1) {
+        bit = x & 31;
+        off = (x >> 5) * 4;
+        len = DIV_ROUND_UP(bit + w, 32) * 4;
+    } else if (depth == 8) {
+        off = x;
+        len = w;
+    } else if (depth || !s->table) {
+        return BLIT_RC_BADGEOM;
+    }
+    if (depth && (s->mstride != DIV_ROUND_UP(s->width * depth, 32) * 4 ||
+                  (uint64_t)s->mask + (uint64_t)s->height * s->mstride >
+                  (1ULL << 32))) {
+        return BLIT_RC_BADGEOM;
+    }
+    /* A failed plot is retried by SpriteExtend. Stage all clipped rows
+     * before modifying any pixel so retries can never double-blend. */
+    unsigned stride = w * 4 + len;
+    if ((uint64_t)stride * h > BLIT_MAX_BYTES) {
+        return BLIT_RC_BADGEOM;
+    }
+    buf = blit_scratch(s, stride * h);
+    for (unsigned plane = 0; plane <= !!depth; plane++) {
+        uint32_t step = plane ? s->mstride : s->sstride;
+        uint64_t va = plane ? s->mask + off : s->src + x * 4;
+        uint8_t *row = buf + (plane ? w * 4 : 0);
+
+        for (unsigned j = 0; j < h; j++) {
+            if (!blit_src_read(win, va + (y + j) * step, row + j * stride,
+                               plane ? len : w * 4)) {
+                blit_src_drop(win);
+                return BLIT_RC_FAULT;
+            }
+        }
+        blit_src_drop(win);
+    }
+    dst = blit_map(addr, span, &mapped);
+    if (!dst) {
+        return BLIT_RC_FAULT;
+    }
+    for (unsigned j = 0; j < h; j++) {
+        uint8_t *row = buf + j * stride;
+
+        blit_blend(dst + j * pitch, row, row + w * 4, depth, bit, w, s->table);
+    }
+    blit_unmap(dst, mapped);
+    s->n_copy++;
+    s->bytes += (uint64_t)w * h * 4;
+    return BLIT_RC_OK;
+}
+
 static uint32_t blit_sprite(RISCOSBlitterState *s)
 {
     BCM2835FBConfig cfg;
@@ -634,8 +738,11 @@ static uint32_t blit_sprite(RISCOSBlitterState *s)
      * All inclusive, all top-left origin. */
     x0 = MAX(s->dstx, s->clipx0);
     y0 = MAX(s->dsty, s->clipy0);
-    x1 = MIN(s->dstx + (int32_t)s->width - 1, s->clipx1);
-    y1 = MIN(s->dsty + (int32_t)s->height - 1, s->clipy1);
+    if (!s->width || !s->height) {
+        return BLIT_RC_OK;
+    }
+    x1 = MIN((int64_t)s->dstx + s->width - 1, s->clipx1);
+    y1 = MIN((int64_t)s->dsty + s->height - 1, s->clipy1);
     x0 = MAX(x0, 0);
     y0 = MAX(y0, 0);
     x1 = MIN(x1, (int32_t)cfg.xres - 1);
@@ -657,6 +764,13 @@ static uint32_t blit_sprite(RISCOSBlitterState *s)
         }
         if (first + span > fbsize) {
             return BLIT_RC_RANGE;
+        }
+        if (s->flags & BLIT_F_COMPOSITE) {
+            if (bpp != 4 || cfg.bpp != 32 || (uint64_t)(x0 + w) * 4 > pitch) {
+                return BLIT_RC_BADGEOM;
+            }
+            return blit_composite(s, &win, cfg.base + first, span, pitch,
+                                  skip_x, skip_y, w, h);
         }
         {
             /* expanded row, a destination row when the framebuffer is
@@ -724,6 +838,18 @@ static uint32_t blit_sprite(RISCOSBlitterState *s)
                 sy = s->height - 1 - sy;
             }
             src = s->src + (uint64_t)sy * s->sstride + (uint64_t)skip_x * bpp;
+
+            /* Bypass the scratch row only when every source byte is
+             * already mapped. The regular path still handles page faults,
+             * translation tables, masks and partially mapped rows. */
+            if (fbhost && !(s->flags & (BLIT_F_TABLE | BLIT_F_MASK)) &&
+                (s->flags & BLIT_F_SRC_VIRT) && win.valid &&
+                src >= win.va_base && win.run_len >= w * bpp &&
+                src - win.va_base <= win.run_len - w * bpp) {
+                memmove(fbhost + (uint64_t)j * pitch,
+                        win.host + (src - win.va_base), w * bpp);
+                continue;
+            }
 
             if (s->flags & BLIT_F_TABLE) {
                 /* whole packed row, then expanded into the row buffer */
@@ -883,7 +1009,7 @@ static uint64_t blit_read(void *opaque, hwaddr offset, unsigned size)
         return BLIT_VERSION_VALUE;
     case BLIT_FEATURES:
         return BLIT_FEATURE_FILL | BLIT_FEATURE_COPY | BLIT_FEATURE_SPRITE
-               | BLIT_FEATURE_MASK | BLIT_FEATURE_TABLE;
+               | BLIT_FEATURE_MASK | BLIT_FEATURE_TABLE | BLIT_FEATURE_COMPOSITE;
     case BLIT_GO:
         return s->status;
     default:

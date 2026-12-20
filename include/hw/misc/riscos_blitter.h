@@ -78,6 +78,7 @@
 #define BLIT_FEATURE_SPRITE 0x4
 #define BLIT_FEATURE_MASK   0x8
 #define BLIT_FEATURE_TABLE  0x10
+#define BLIT_FEATURE_COMPOSITE 0x20
 
 #define BLIT_F_FB          0x1  /* DEST is a framebuffer byte offset */
 /*
@@ -110,6 +111,11 @@
  * every old-format sprite the desktop still uses.
  */
 #define BLIT_F_TABLE       0x10
+
+/* Type 6 sprite, virtual, same-format 32bpp. SRCBPP specifies the
+ * separate mask depth (0, 1 or 8). TABLE is the OS_SpriteOp translucency
+ * byte. Only valid together with SRC_VIRT and no other flags. */
+#define BLIT_F_COMPOSITE   0x20
 
 #define BLIT_OP_NOP        0
 #define BLIT_OP_FILL       1

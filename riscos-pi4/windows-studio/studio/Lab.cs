@@ -9,7 +9,7 @@ using J = System.Collections.Generic.Dictionary<string,object>;
 namespace Pi4 {
 internal sealed class Lab : IDisposable {
     const string TemplateHash="db6e5972ef64248a85270435fcac8d29e32e5c7653aab87e0c5239155faaf535";
-    const string PortableHash="f440771048d2da16bd28244c394778e923c7f9506515eb8805664ac96fe137ae";
+    const string PortableHash="c4e750423336bde4bf28956e2facb34d8256d7c9833bd14631f10afc3af03be9";
     readonly int ram;
     Bridge bridge;
     Qmp q;

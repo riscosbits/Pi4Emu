@@ -64,8 +64,13 @@ Run the offscreen Direct3D check from the patched source root. It creates a WARP
 g++ -std=c++17 -I. -O1 "$KIT/studio-draw.cpp" -o cpu-draw.exe \
   -ld3d11 -ldxgi -ld3dcompiler -lwindowscodecs -lole32 -lshell32 -lz -luuid -lgdi32
 ./cpu-draw.exe
+g++ -std=c++17 -I. -O2 "$KIT/studio-moves.cpp" -o gpu-moves.exe \
+  -ld3d11 -ldxgi -ld3dcompiler -lwindowscodecs -lole32 -lshell32 -lz -luuid -lgdi32
+./gpu-moves.exe
 python "$KIT/studio-sanity.py" "$CONTROL" "$CANDIDATE"
 ```
+
+The moves check uses the Windows graphics adapter offscreen. Use `./gpu-moves.exe warp` to use the software renderer instead. It compares overlapping copies, intervening ARM edits, the CPU shadow and Direct3D readback at 1080p and 4K. The reported time covers simulated scrolling and texture updates only. Guest execution, window composition and display synchronisation are outside the measurement.
 
 Set CONTROL to the previous Windows Pi4-CPU executable and CANDIDATE to the new executable. The ARM payload compares observable register, status, memory and self-modifying code results. It deliberately collides two functions in the same jump-cache slot. Ignore the printed loop rate because the reference and candidate CPU flags differ.
 
@@ -117,6 +122,37 @@ $csc="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 ```
 
 Check the guest copy and the printed digest. Time stamps change the checksum on a fresh preparation. Install the verified `Lab.qcow2` under `Persistent-kit\Pi4-Studio-lab.qcow2` in a new installation and set the corresponding digest in `studio\Lab.cs` before rebuilding the launcher. Keep these local overlays and their backing files private.
+
+### Windows 0.1.1 release inputs
+
+The portable package uses the published 0.1.0 Windows ZIP as its source
+for the unmodified files. Run `bundle-update.py` as shown in the repository
+README. The inputs directory contains exactly the following release inputs
+that the script reads.
+
+* `qemu-system-aarch64.exe` is the tested Windows build with Graphics 02.
+* `clean.qcow2` supplies both the first writable SD and the clean ROM
+  import template. `lab.qcow2` supplies the offline Control Bridge template.
+* `Pi4Control.exe` is built by `studio/build.ps1` after setting the new
+  portable lab digest in `studio/Lab.cs`. The desktop launcher is unchanged.
+
+For each SD start from a new copy of the corresponding 0.1.0 portable
+template in an isolated guest. Keep the original boot scripts. Build
+GVFill from `../blitter/blitmod.s` following the blitter build instructions.
+Use `../hostnet/upgrade-hostnet.py` and the original HostNet 6.00 module
+for the 6.01 standalone fix. Copy the two modules via HostFS to
+`SDFS::0.$.Pi4Boot.GVFill` and `SDFS::0.$.Pi4Boot.HostNet`, retaining
+filetype FFA. Read both back to verify their SHA-256 digests, dismount
+the SD and stop the guest. Test a copy so the release templates stay clean.
+The offline lab keeps networking disabled. Verify the portable lab using
+`studio-lab-check.py` with the rebuilt client.
+
+The original inputs can also be recovered from the corresponding Windows
+release. Extract the two templates from `Persistent-kit` and rename them
+as above. Rebuilding changes timestamps. After validating a new build,
+update the pinned release digests before packaging. The embedded
+`Pi4-Studio.patch` covers the earlier Windows port. `Pi4Emu-v0.1.1.patch`
+contains the changes from the repository's v0.1.0 tag.
 
 ### Local package notes
 

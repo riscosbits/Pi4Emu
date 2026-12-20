@@ -104,6 +104,10 @@ static struct {
     bool packed, shadow_valid, mips_ready;
     bool auto_mips;                  /* decoder format supports GenerateMips */
     ID3D11Texture2D *decoded;       /* linear RGB, xres x yres */
+    ID3D11Texture2D *move_temp;     /* overlapping copies need a separate source */
+    bool no_moves;
+    ID3D11ShaderResourceView *fit_mips;
+    UINT fit_levels;
     ID3D11RenderTargetView *dec_rtv;
     ID3D11ShaderResourceView *dec_srv;
 
@@ -2013,6 +2017,12 @@ static void fb_release_pipeline(void)
     if (fb.pal_srv) fb.pal_srv->Release();
     if (fb.palette) fb.palette->Release();
     if (fb.dec_srv) fb.dec_srv->Release();
+    if (fb.fit_mips) fb.fit_mips->Release();
+    if (fb.move_temp) fb.move_temp->Release();
+    fb.fit_mips = nullptr;
+    fb.fit_levels = 0;
+    fb.move_temp = nullptr;
+    fb.no_moves = false;
     if (fb.dec_rtv) fb.dec_rtv->Release();
     if (fb.decoded) fb.decoded->Release();
     free(fb.shadow);
@@ -2294,6 +2304,100 @@ static uint32_t fb_skipped;          /* frames the copy was skipped */
 static uint32_t fb_dropped;          /* copies dropped, guest drew during */
 static bool fb_seen_damage;          /* the blitter has ever reported */
 static uint64_t fb_copy_us;          /* time actually spent copying */
+static uint64_t gpu_moved_bytes, host_upload_bytes;
+static uint32_t gpu_moves;
+
+/* Drop hints instead of delaying either thread. Addresses are just keys:
+ * earlier moves, reused RAM and a mode change are all harmless because we
+ * verify every pixel against the previous texture's CPU shadow. */
+struct MoveHint {
+    uintptr_t src, dst;
+    unsigned bytes, rows, pitch;
+};
+static SRWLOCK move_lock = SRWLOCK_INIT;
+static MoveHint latest_move;
+
+extern "C" void dx11_note_copy(uintptr_t src, uintptr_t dst, unsigned width,
+                                unsigned rows, unsigned pitch)
+{
+    if (TryAcquireSRWLockExclusive(&move_lock)) {
+        latest_move = {src, dst, width, rows, pitch};
+        ReleaseSRWLockExclusive(&move_lock);
+    }
+}
+
+struct ScreenMove {
+    unsigned sx, sy, x, y, w, h;
+};
+
+static bool fb_find_move(const Dx11FbView *v, const uint8_t *base,
+                         unsigned l, unsigned t, unsigned r, unsigned b,
+                         ScreenMove &m)
+{
+    if (!fb.shadow_valid || fb.no_moves ||
+        (uint64_t)(r - l) * (b - t) < 32768 ||
+        !TryAcquireSRWLockExclusive(&move_lock)) {
+        return false;
+    }
+    MoveHint h = latest_move;
+    latest_move = {};
+    ReleaseSRWLockExclusive(&move_lock);
+    const uintptr_t start = (uintptr_t)base;
+    if (!h.bytes || !h.rows || h.pitch != v->pitch || h.bytes % 4 ||
+        h.src < start || h.dst < start) {
+        return false;
+    }
+    auto locate = [&](uintptr_t addr, unsigned &x, unsigned &y) {
+        uintptr_t offset = addr - start;
+        uintptr_t col = offset % h.pitch;
+        if (offset / h.pitch >= v->yres || col % 4 ||
+            col + h.bytes > (size_t)v->xres * 4) return false;
+        x = (unsigned)(col / 4);
+        y = (unsigned)(offset / h.pitch);
+        return h.rows <= v->yres - y;
+    };
+    if (!locate(h.src, m.sx, m.sy) || !locate(h.dst, m.x, m.y)) return false;
+    unsigned endx = m.x + h.bytes / 4;
+    unsigned endy = m.y + h.rows;
+    if (endx > r) endx = r;
+    if (endy > b) endy = b;
+    if (l > m.x) { m.sx += l - m.x; m.x = l; }
+    if (t > m.y) { m.sy += t - m.y; m.y = t; }
+    if (endx <= m.x || endy <= m.y) return false;
+    m.w = endx - m.x;
+    m.h = endy - m.y;
+    if ((uint64_t)m.w * m.h < 32768) return false;
+
+    /* A second DMA, an ARM store or a masked sprite can change the moved
+     * area before presentation. Fall back without touching the shadow. */
+    size_t row = (size_t)v->xres * 4;
+    for (unsigned i = 0; i < m.h; ++i) {
+        if (memcmp(fb.shadow + (m.sy + i) * row + m.sx * 4,
+                   base + (size_t)(m.y + i) * h.pitch + m.x * 4, m.w * 4)) {
+            return false;
+        }
+    }
+    if (!fb.move_temp) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = v->xres;
+        td.Height = v->yres;
+        td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        if (FAILED(dx11.device->CreateTexture2D(&td, nullptr, &fb.move_temp))) {
+            fb.no_moves = true;
+            return false;
+        }
+    }
+    /* Mirror exactly what the GPU will do, even if guest RAM changes
+     * between verification and capture. Do not reread the moved pixels. */
+    for (unsigned i = 0; i < m.h; ++i) {
+        unsigned j = m.y > m.sy ? m.h - 1 - i : i;
+        memmove(fb.shadow + (m.y + j) * row + m.x * 4,
+                fb.shadow + (m.sy + j) * row + m.sx * 4, m.w * 4);
+    }
+    return true;
+}
 
 /*
  * How long the copy may be deferred while waiting for the guest to stop
@@ -2468,13 +2572,29 @@ static bool fb_upload_packed(const Dx11FbView *v, bool gate, bool &pending,
     LARGE_INTEGER a, b, f;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&a);
-    if (row == v->pitch && !left && right == v->xres) {
-        memcpy(fb.shadow + top * row, base + top * row, (bottom - top) * row);
-    } else {
-        for (unsigned y = top; y < bottom; y++) {
-            memcpy(fb.shadow + y * row + left * 4,
-                   base + (size_t)y * v->pitch + left * 4, (right - left) * 4);
+    ScreenMove m = {};
+    bool move = fb_find_move(v, base, left, top, right, bottom, m);
+    D3D11_BOX boxes[4];
+    unsigned count = 0;
+    auto capture = [&](unsigned x, unsigned y, unsigned x2, unsigned y2) {
+        if (x >= x2 || y >= y2) return;
+        boxes[count++] = {x, y, 0, x2, y2, 1};
+        if (row == v->pitch && !x && x2 == v->xres) {
+            memcpy(fb.shadow + y * row, base + y * row, (y2 - y) * row);
+        } else {
+            for (; y < y2; ++y) {
+                memcpy(fb.shadow + y * row + x * 4,
+                       base + (size_t)y * v->pitch + x * 4, (x2 - x) * 4);
+            }
         }
+    };
+    if (move) {
+        capture(left, top, right, m.y);
+        capture(left, m.y, m.x, m.y + m.h);
+        capture(m.x + m.w, m.y, right, m.y + m.h);
+        capture(left, m.y + m.h, right, bottom);
+    } else {
+        capture(left, top, right, bottom);
     }
     QueryPerformanceCounter(&b);
     fb_copy_us += (uint64_t)((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart);
@@ -2489,9 +2609,20 @@ static bool fb_upload_packed(const Dx11FbView *v, bool gate, bool &pending,
         }
     }
 
-    D3D11_BOX box = { left, top, 0, right, bottom, 1 };
-    dx11.context->UpdateSubresource(fb.decoded, 0, &box,
-                                    fb.shadow + top * row + left * 4, (UINT)row, 0);
+    if (move) {
+        D3D11_BOX src = {m.sx, m.sy, 0, m.sx + m.w, m.sy + m.h, 1};
+        D3D11_BOX tmp = {0, 0, 0, m.w, m.h, 1};
+        dx11.context->CopySubresourceRegion(fb.move_temp, 0, 0, 0, 0, fb.decoded, 0, &src);
+        dx11.context->CopySubresourceRegion(fb.decoded, 0, m.x, m.y, 0, fb.move_temp, 0, &tmp);
+        gpu_moves++;
+        gpu_moved_bytes += (uint64_t)m.w * m.h * 4;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &box = boxes[i];
+        dx11.context->UpdateSubresource(fb.decoded, 0, &box,
+                fb.shadow + box.top * row + box.left * 4, (UINT)row, 0);
+        host_upload_bytes += (uint64_t)(box.right - box.left) * (box.bottom - box.top) * 4;
+    }
     fb.shadow_valid = true;
     fb.have_good = true;
     fb.mips_ready = false;
@@ -2846,6 +2977,45 @@ static void dx11_draw_pointer(const Dx11FbView *v)
     dx11.context->PSSetConstantBuffers(1, 1, &nobuf);
 }
 
+/* A slightly reduced desktop needs only the first half-size level.
+ * Generate the mip levels that trilinear filtering can actually sample.
+ * Use the same restricted view for drawing, including a held resize. */
+static ID3D11ShaderResourceView *fb_fit_view(const GuestView &view)
+{
+    if (!fb.auto_mips ||
+        (view.w >= (int)fb.xres && view.h >= (int)fb.yres)) {
+        return fb.dec_srv;
+    }
+    unsigned levels = 1;
+    unsigned side = fb.xres > fb.yres ? fb.xres : fb.yres;
+    uint64_t w = view.w, h = view.h;
+    while (side > 1 && (w < fb.xres || h < fb.yres)) {
+        ++levels;
+        side >>= 1;
+        w *= 2;
+        h *= 2;
+    }
+    if (levels != fb.fit_levels) {
+        if (fb.fit_mips) fb.fit_mips->Release();
+        fb.fit_mips = nullptr;
+        D3D11_SHADER_RESOURCE_VIEW_DESC d = {};
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        d.Texture2D.MipLevels = levels;
+        if (FAILED(dx11.device->CreateShaderResourceView(fb.decoded, &d, &fb.fit_mips))) {
+            fb.fit_mips = nullptr;
+        }
+        fb.fit_levels = levels;
+        fb.mips_ready = false;
+    }
+    ID3D11ShaderResourceView *srv = fb.fit_mips ? fb.fit_mips : fb.dec_srv;
+    if (!fb.mips_ready) {
+        dx11.context->GenerateMips(srv);
+        fb.mips_ready = true;
+    }
+    return srv;
+}
+
 static bool dx11_render_frame(bool *reuse = nullptr)
 {
     Dx11FbView v;
@@ -2853,14 +3023,17 @@ static bool dx11_render_frame(bool *reuse = nullptr)
     if (++frame_count % 300 == 0) {
         dx11_log("frame %u: pipeline %s, fb gen %u, %ux%u bpp %u, "
                  "copied %u, skipped %u, dropped %u, copy %llu ms, "
-                 "blitter %s, mouse moves %u, buttons %u, tracked %u, clean %u",
+                 "blitter %s, mouse moves %u, buttons %u, tracked %u, clean %u, "
+                 "GPU moves %u (%llu KiB), uploads %llu KiB",
                  frame_count, fb.up ? "up" : "down",
                  fb.generation, fb.xres, fb.yres, fb.bpp,
                  fb_uploads, fb_skipped, fb_dropped,
                  (unsigned long long)(fb_copy_us / 1000),
                  fb_seen_damage ? "seen" : "absent",
                  dx11.mouse_moves, dx11.mouse_buttons,
-                 watch_fb.polls, watch_fb.unchanged);
+                 watch_fb.polls, watch_fb.unchanged, gpu_moves,
+                 (unsigned long long)(gpu_moved_bytes / 1024),
+                 (unsigned long long)(host_upload_bytes / 1024));
     }
     /* The status line: window title carries the guest's mode and the
      * presented frame rate, once a second.  (The sprint's instruction
@@ -3036,17 +3209,11 @@ static bool dx11_render_frame(bool *reuse = nullptr)
         dx11.context->OMSetRenderTargets(0, nullptr, nullptr);
         fb.mips_ready = false;
     }
-    /* A held frame can be resized. Build its mip chain on first use. */
-    if (!direct && fb.auto_mips && !fb.mips_ready &&
-        (view.w < (int)v.xres || view.h < (int)v.yres)) {
-        dx11.context->GenerateMips(fb.dec_srv);
-        fb.mips_ready = true;
-    }
     if (direct) {
         dx11.context->OMSetRenderTargets(1, &dx11.rtv, nullptr);
     } else {
         /* scale pass: decoded surface in the fitted viewport */
-        ID3D11ShaderResourceView *dec = fb.dec_srv;
+        ID3D11ShaderResourceView *dec = fb_fit_view(view);
         dx11.context->OMSetRenderTargets(1, &dx11.rtv, nullptr);
         /* t0 the decoded guest screen, t1 the backdrop image if there is one;
          * the shader only reads t1 when the mode says to, but an unbound slot

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the HostNet module: Internet 6.00, the guest half of host-side
+# Build the HostNet module: Internet 6.01, the guest half of host-side
 # sockets.  The toolchain and runtime the retired v0 HostFS build used --
 # roscc's module linker, clang for ARM, the rostrt runtime -- because the
 # module has to run from ROM, and cmhg's header and the C stubs both write
@@ -36,8 +36,8 @@ TRIPLE=armv8a-none-eabi
 CPU=cortex-a72
 OUT=build
 
-VERSION="6.00"
-DATE="15 Sep 2026"
+VERSION="6.01"
+DATE="20 Dec 2026"
 
 # ROSTRT_STATIC_HEAP because this is a module: it has no application slot
 # to grow a heap into, so the runtime uses static arrays instead of the
