@@ -53,7 +53,7 @@ static inline unsigned int tb_jmp_cache_hash_bits(vaddr pc, unsigned bits)
 
 static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
 {
-#if defined(_WIN64) && defined(TARGET_PAGE_BITS_VARY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && defined(TARGET_PAGE_BITS_VARY)
     /* Fold the shifts to immediates for the usual 4 KiB target page. */
     if (likely(TARGET_PAGE_BITS == 12)) {
         return tb_jmp_cache_hash_bits(pc, 12);

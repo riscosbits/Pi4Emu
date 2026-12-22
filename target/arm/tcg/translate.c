@@ -31,7 +31,7 @@
 #include "exec/translator.h"
 #include "helper.h"
 #include "helper-mve.h"
-#if defined(_WIN64) && defined(__x86_64__) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && defined(__x86_64__) && !defined(CONFIG_USER_ONLY)
 #include "accel/tcg/tb-hash.h"
 #include "accel/tcg/internal-common.h"
 #endif
@@ -1333,7 +1333,7 @@ void write_neon_element64(TCGv_i64 src, int reg, int ele, MemOp memop)
  */
 static void gen_a32_cached_jump(DisasContext *s)
 {
-#if defined(_WIN64) && defined(__x86_64__) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && defined(__x86_64__) && !defined(CONFIG_USER_ONLY)
     const TranslationBlock *from = s->base.tb;
     uint32_t cf = tb_cflags(from);
     TCGLabel *miss;
@@ -1433,7 +1433,7 @@ static void gen_a32_cached_jump(DisasContext *s)
 
 static void gen_goto_ptr(void)
 {
-#ifndef _WIN32
+#if !defined(_WIN32) && !(defined(__linux__) && defined(__x86_64__))
     tcg_gen_lookup_and_goto_ptr();
 #else
     tcg_gen_lookup_and_goto_ptr_with(gen_helper_arm_lookup_tb_ptr);
@@ -5360,7 +5360,7 @@ static void op_addr_block_post(DisasContext *s, arg_ldst_block *a,
 static TCGLabel *gen_a32_ram_block(DisasContext *s, arg_ldst_block *a,
                                    int n, bool load)
 {
-#if defined(_WIN64) && defined(__x86_64__) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && defined(__x86_64__) && !defined(CONFIG_USER_ONLY)
     TCGLabel *slow, *done;
     TCGv_i32 addr, limit;
     TCGv_i64 va, slot, tag, page, mask;
@@ -7237,7 +7237,7 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
             gen_helper_yield(tcg_env);
             break;
         case DISAS_SWI:
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
             /*
              * The return PC and condition state are already synchronised.
              * SVC ends the block, so an ordinary unlinked return can take

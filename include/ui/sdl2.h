@@ -34,6 +34,15 @@ struct sdl2_console {
     SDL_Texture *texture;
     SDL_Window *real_window;
     SDL_Renderer *real_renderer;
+    bool direct;
+    int direct_format, last_w, last_h;
+    int *map_x;
+    uint32_t tablet_buttons;
+    uint32_t sent_buttons;
+    bool menu_key_down;
+    int tablet_x, tablet_y;
+    int64_t active_until_us;
+    int map_width, map_source;
     int idx;
     int last_vm_running; /* per console for caption reasons */
     int x, y, w, h;
@@ -55,6 +64,7 @@ struct sdl2_console {
 #endif
 };
 
+SDL_Rect pi4_viewport(int w, int h, int sw, int sh);
 void sdl2_window_create(struct sdl2_console *scon);
 void sdl2_window_destroy(struct sdl2_console *scon);
 void sdl2_window_resize(struct sdl2_console *scon);

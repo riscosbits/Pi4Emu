@@ -357,6 +357,26 @@ static void note_input(void)
     input_until = display_us() + 220000;
 }
 
+/* Menu on the keyboard and the physical middle button drive one guest
+ * button. Key repeat and overlapping presses must not generate extra
+ * edges. A keyboard press uses the current guest pointer position. */
+static bool menu_key_down;
+
+static void dx11_sync_menu()
+{
+    static bool sent;
+    bool down = menu_key_down || (mouse.buttons & MK_MBUTTON);
+
+    if (down != sent) {
+        sent = down;
+        note_input();
+        dx11_glue_mouse_btn(1, down);
+        if (down) {
+            dx11.mouse_buttons++;
+        }
+    }
+}
+
 static void dx11_mouse_send_abs(int gx, int gy)
 {
     if (mouse.gxres > 1 && mouse.gyres > 1) {
@@ -521,6 +541,8 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
          * mouse input is not delivered to it. */
         return DefWindowProcW(h, msg, w, l);
     case WM_KILLFOCUS:
+        menu_key_down = false;
+        dx11_sync_menu();
         wheel_delta = 0;
         /* A chord may finish in a different window. Send releases in
          * queue order so modifiers cannot stick after switching away. */
@@ -535,6 +557,11 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
     case WM_SYSKEYDOWN:
         if (l & (1u << 30)) {
             return 0;               /* guest handles key repeat */
+        }
+        if (w == VK_APPS) {
+            menu_key_down = true;
+            dx11_sync_menu();
+            return 0;
         }
         /* Alt+Enter is the fullscreen toggle, and never reaches the guest */
         if (msg == WM_SYSKEYDOWN && w == VK_RETURN
@@ -557,6 +584,11 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
         return 0;
     case WM_KEYUP:
     case WM_SYSKEYUP:
+        if (w == VK_APPS) {
+            menu_key_down = false;
+            dx11_sync_menu();
+            return 0;
+        }
         /* PrintScreen only ever arrives as an up event; no down precedes
          * it, so the screenshot hook lives here. */
         if (w == VK_SNAPSHOT) {
@@ -594,9 +626,12 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
         mouse.buttons |= msg == WM_LBUTTONDOWN ? MK_LBUTTON
                          : msg == WM_MBUTTONDOWN ? MK_MBUTTON : MK_RBUTTON;
         SetCapture(h);                  /* the up arrives even outside */
-        dx11_glue_mouse_btn(msg == WM_LBUTTONDOWN ? 0
-                            : msg == WM_MBUTTONDOWN ? 1 : 2, true);
-        dx11.mouse_buttons++;
+        if (msg == WM_MBUTTONDOWN) {
+            dx11_sync_menu();
+        } else {
+            dx11_glue_mouse_btn(msg == WM_LBUTTONDOWN ? 0 : 2, true);
+            dx11.mouse_buttons++;
+        }
         return 0;
     case WM_LBUTTONUP:
     case WM_MBUTTONUP:
@@ -608,8 +643,11 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
         }
         note_input();
         mouse.buttons &= ~mask;
-        dx11_glue_mouse_btn(msg == WM_LBUTTONUP ? 0
-                            : msg == WM_MBUTTONUP ? 1 : 2, false);
+        if (msg == WM_MBUTTONUP) {
+            dx11_sync_menu();
+        } else {
+            dx11_glue_mouse_btn(msg == WM_LBUTTONUP ? 0 : 2, false);
+        }
         if (!mouse.buttons && GetCapture() == h) {
             ReleaseCapture();
         }
@@ -617,9 +655,9 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
     }
     case WM_CAPTURECHANGED:
         if (mouse.buttons & MK_LBUTTON) dx11_glue_mouse_btn(0, false);
-        if (mouse.buttons & MK_MBUTTON) dx11_glue_mouse_btn(1, false);
         if (mouse.buttons & MK_RBUTTON) dx11_glue_mouse_btn(2, false);
         mouse.buttons = 0;
+        dx11_sync_menu();
         return 0;
     case WM_MOUSEWHEEL:
         if (!kbd.on) {

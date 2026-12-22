@@ -19,7 +19,7 @@ internal static class CardSetup {
         HttpWebRequest request=(HttpWebRequest)WebRequest.Create(Url);
         request.Timeout=30000;
         request.ReadWriteTimeout=30000;
-        request.UserAgent="Pi4Emu/0.1.2";
+        request.UserAgent="Pi4Emu/0.1.3";
         using (WebResponse response=request.GetResponse())
         using (Stream input=response.GetResponseStream()) {
             int total=0, percent=-1, count;

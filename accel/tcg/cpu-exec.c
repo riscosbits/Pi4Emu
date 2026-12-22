@@ -216,7 +216,7 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
 static inline void tb_cache_insert(CPUJumpCache *jc, unsigned h,
                                    TCGTBCPUState s, TranslationBlock *tb)
 {
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
     jc->pages[h >> TB_JMP_PAGE_BITS] |= tb_jmp_page_bit(s.pc);
     if ((s.cflags & (CF_A32_FAST | CF_PCREL | CF_PARALLEL)) == CF_A32_FAST) {
         TranslationBlock *previous = qatomic_read(&jc->array[h].tb);
@@ -236,7 +236,7 @@ static inline TranslationBlock *tb_cache_miss(CPUState *cpu, TCGTBCPUState s,
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     TranslationBlock *tb;
 
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
     if ((s.cflags & (CF_A32_FAST | CF_PCREL | CF_PARALLEL)) == CF_A32_FAST) {
         tb = qatomic_read(&jc->victim[h]);
         if (tb && tb->pc == s.pc && tb->cs_base == s.cs_base &&
@@ -253,7 +253,7 @@ static inline TranslationBlock *tb_cache_miss(CPUState *cpu, TCGTBCPUState s,
     return tb;
 }
 
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
 /* The caller has already computed the complete TB key, checked for
  * breakpoints and tracing, and enabled I/O for a possible MMU walk. */
 const void *tcg_lookup_after_miss(CPUState *cpu, TCGTBCPUState s, unsigned h)
@@ -774,7 +774,7 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
 
         bql_lock();
         tcg_ops->do_interrupt(cpu);
-#if defined(_WIN64)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
         /* The completed exception already breaks the chain: the loop
          * below always starts with last_tb == NULL. Consume a standalone
          * EXITTB under this lock. Never clear IRQs or a combined request. */
@@ -1054,7 +1054,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             }
 
             cpu_loop_exec_tb(cpu, tb, s.pc, &last_tb, &tb_exit);
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
             /* A synchronous A32 SVC may return through exit_tb(NULL, 0).
              * Deliver it before considering IRQs or fetching another TB. */
             if (unlikely(!last_tb && cpu->exception_index >= 0 &&

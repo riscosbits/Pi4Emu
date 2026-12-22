@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -16,6 +19,7 @@ internal sealed class Settings {
     public string Mode = "";
     public int Refresh = 60;
     public string Colours = "Auto";
+    public string DnsMode = "Auto", DnsAddress = "";
     public bool Sound = true, Network = true, Bridge = false;
     public bool FullCopy = false, RelativePC = false, FileRam = false;
     public string BaseImage = "";
@@ -28,6 +32,10 @@ internal sealed class Settings {
     public static readonly string[] Sizes = {"", "640x480", "800x600", "1024x768", "1152x720", "1280x720",
         "1280x800", "1280x1024", "1440x900", "1600x1200", "1920x1080", "1920x1200"};
     public void Validate() {
+        if (DnsMode!="Auto" && DnsMode!="Manual" && DnsMode!="SD")
+            throw new InvalidDataException("Choose a DNS mode.");
+        if (Network && DnsMode=="Manual" && !HostDns.Valid(DnsAddress))
+            throw new InvalidDataException("Enter a DNS server as four decimal IPv4 numbers, or choose Automatic.");
         if ((Memory != 2 && Memory != 4 && Memory != 8) ||
             (Refresh != 30 && Refresh != 60) || Array.IndexOf(Sizes, Mode) < 0 ||
             (Colours != "Auto" && Colours != "Normal" && Colours != "Swap") ||
@@ -55,6 +63,50 @@ internal sealed class Settings {
         return s;
     }
 }
+// Only the factory DNS destination is aliased. The guest keeps its own
+// resolver configuration and the launcher never edits a user's SD layer.
+internal static class HostDns {
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetBestInterface(uint destination, out uint index);
+
+    internal static bool Valid(string text) {
+        IPAddress ip;
+        if (!IPAddress.TryParse(text??"", out ip) ||
+            ip.AddressFamily!=AddressFamily.InterNetwork || ip.ToString()!=text)
+            return false;
+        byte first=ip.GetAddressBytes()[0];
+        return first>0 && first<224;
+    }
+
+    internal static string Automatic() {
+        // Route lookup only, no packet is sent. Do not pick an unrelated
+        // VPN or virtual adapter merely because it comes first in the list.
+        try {
+            uint index;
+            if (GetBestInterface(0x01010101, out index)!=0) return null;
+            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces()) {
+                if (nic.OperationalStatus!=OperationalStatus.Up ||
+                    !nic.Supports(NetworkInterfaceComponent.IPv4)) continue;
+                IPInterfaceProperties props;
+                try {
+                    props=nic.GetIPProperties();
+                    var v4=props.GetIPv4Properties();
+                    if (v4==null || v4.Index!=index) continue;
+                } catch (NetworkInformationException) { continue; }
+                foreach (IPAddress ip in props.DnsAddresses)
+                    if (Valid(ip.ToString())) return ip.ToString();
+                break;
+            }
+        } catch (NetworkInformationException) { }
+        return null;
+    }
+
+    internal static string Resolve(Settings s) {
+        if (!s.Network || s.DnsMode=="SD") return null;
+        return s.DnsMode=="Manual" ? s.DnsAddress : Automatic();
+    }
+}
+
 internal sealed class Profile {
     public const string OriginalCardHash = "ea3ab005e2f13b99036b21b1ab4d45d05c68fb2febbdb64b651cb018129783e0";
     public static readonly bool Portable=File.Exists(Util.Here("Pi4-portable.txt"));
@@ -261,6 +313,9 @@ internal static class Machine {
             "-audiodev", (!headless && s.Sound ? "dsound" : "none") + ",id=snd0",
             "-display",headless ? "none" : "dx11"
         });
+        string dns=HostDns.Resolve(s);
+        if (!String.IsNullOrEmpty(dns) && dns!="192.168.1.254")
+            a.AddRange(new string[]{"-global","hostnet.dns="+dns});
         if (s.Mode != "") a.AddRange(new string[]{"-global","bcm2835-property.mode=" + s.Mode});
         if (s.Colours=="Swap" || (s.Colours=="Auto" && p.Digest!=Profile.Hash530))
             a.AddRange(new string[]{"-global","bcm2835-fb.reverse-pixel-order=on"});

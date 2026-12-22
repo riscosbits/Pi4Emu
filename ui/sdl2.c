@@ -53,6 +53,9 @@ static int gui_grab_code = KMOD_LALT | KMOD_LCTRL;
 static SDL_Cursor *sdl_cursor_normal;
 static SDL_Cursor *sdl_cursor_hidden;
 static int absolute_enabled;
+/* WSLg passes absolute pointer coordinates from the Windows desktop.
+ * Do not confine the host pointer or rescale SDL's logical coordinates. */
+static bool pi4_free_tablet;
 static bool guest_cursor;
 static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
@@ -128,7 +131,12 @@ void sdl2_window_create(struct sdl2_console *scon)
 #endif
     } else {
         /* The SDL renderer is only used by sdl2-2D, when OpenGL is disabled */
-        scon->real_renderer = SDL_CreateRenderer(scon->real_window, -1, 0);
+        scon->direct = pi4_free_tablet &&
+                       g_strcmp0(g_getenv("PI4_SDL_DIRECT"), "1") == 0 &&
+                       SDL_GetWindowSurface(scon->real_window) != NULL;
+        if (!scon->direct) {
+            scon->real_renderer = SDL_CreateRenderer(scon->real_window, -1, 0);
+        }
     }
 
     sdl_update_caption(scon);
@@ -148,6 +156,9 @@ void sdl2_window_destroy(struct sdl2_console *scon)
         SDL_DestroyRenderer(scon->real_renderer);
         scon->real_renderer = NULL;
     }
+    g_clear_pointer(&scon->map_x, g_free);
+    scon->map_width = scon->map_source = scon->last_w = scon->last_h = 0;
+    scon->direct = false;
     SDL_DestroyWindow(scon->real_window);
     scon->real_window = NULL;
 }
@@ -248,9 +259,60 @@ static void sdl_show_cursor(struct sdl2_console *scon)
     SDL_ShowCursor(SDL_ENABLE);
 }
 
+/* The SDL renderer already maps absolute events to its logical size.
+ * Window surfaces receive physical coordinates, including the bars. */
+static bool pi4_mouse_position(struct sdl2_console *scon, int *x, int *y)
+{
+    int sw = surface_width(scon->surface), sh = surface_height(scon->surface);
+    bool inside;
+
+    if (scon->direct) {
+        int w, h;
+        SDL_Rect v;
+        SDL_GetWindowSize(scon->real_window, &w, &h);
+        v = pi4_viewport(w, h, sw, sh);
+        inside = *x >= v.x && *y >= v.y && *x < v.x + v.w && *y < v.y + v.h;
+        *x = (int64_t)CLAMP(*x - v.x, 0, v.w - 1) * sw / v.w;
+        *y = (int64_t)CLAMP(*y - v.y, 0, v.h - 1) * sh / v.h;
+    } else {
+        inside = *x >= 0 && *y >= 0 && *x < sw && *y < sh;
+        *x = CLAMP(*x, 0, sw - 1);
+        *y = CLAMP(*y, 0, sh - 1);
+    }
+    return inside;
+}
+
+static void pi4_pointer_visibility(struct sdl2_console *scon)
+{
+    if (!pi4_free_tablet || !scon->real_window || !scon->surface ||
+        scon->opengl || (scon->opts->has_show_cursor && scon->opts->show_cursor)) {
+        return;
+    }
+
+    int x, y, w, h;
+    SDL_GetMouseState(&x, &y);
+    SDL_GetWindowSize(scon->real_window, &w, &h);
+    int sw = surface_width(scon->surface);
+    int sh = surface_height(scon->surface);
+    SDL_Rect v = pi4_viewport(w, h, sw, sh);
+    bool hide = (scon->surface->flags & QEMU_CURSOR_COMPOSITED) &&
+                SDL_GetKeyboardFocus() == scon->real_window &&
+                SDL_GetMouseFocus() == scon->real_window &&
+                qemu_input_is_absolute(scon->dcl.con) &&
+                x >= v.x && y >= v.y && x < v.x + v.w && y < v.y + v.h;
+    int visible = hide ? SDL_DISABLE : SDL_ENABLE;
+    if (SDL_ShowCursor(SDL_QUERY) != visible) {
+        SDL_ShowCursor(visible);
+    }
+}
+
 static void sdl_grab_start(struct sdl2_console *scon)
 {
     QemuConsole *con = scon ? scon->dcl.con : NULL;
+
+    if (pi4_free_tablet) {
+        return;
+    }
 
     if (!con || !qemu_console_is_graphic(con)) {
         return;
@@ -312,8 +374,7 @@ static void sdl_mouse_mode_change(Notifier *notify, void *data)
     }
 }
 
-static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
-                                 int x, int y, int state)
+static void sdl_send_buttons(struct sdl2_console *scon, uint32_t state)
 {
     static uint32_t bmap[INPUT_BUTTON__MAX] = {
         [INPUT_BUTTON_LEFT]       = SDL_BUTTON(SDL_BUTTON_LEFT),
@@ -322,18 +383,25 @@ static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
         [INPUT_BUTTON_SIDE]       = SDL_BUTTON(SDL_BUTTON_X1),
         [INPUT_BUTTON_EXTRA]      = SDL_BUTTON(SDL_BUTTON_X2)
     };
-    static uint32_t prev_state;
 
-    if (prev_state != state) {
-        qemu_input_update_buttons(scon->dcl.con, bmap, prev_state, state);
-        prev_state = state;
+    if (scon->menu_key_down) {
+        state |= SDL_BUTTON_MMASK;
     }
+    if (scon->sent_buttons != state) {
+        qemu_input_update_buttons(scon->dcl.con, bmap, scon->sent_buttons, state);
+        scon->sent_buttons = state;
+    }
+}
 
+static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
+                                 int x, int y, int state)
+{
+    sdl_send_buttons(scon, state);
     if (qemu_input_is_absolute(scon->dcl.con)) {
         qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_X,
-                             x, 0, surface_width(scon->surface));
+                             x, 0, surface_width(scon->surface) - (pi4_free_tablet ? 1 : 0));
         qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_Y,
-                             y, 0, surface_height(scon->surface));
+                             y, 0, surface_height(scon->surface) - (pi4_free_tablet ? 1 : 0));
     } else {
         if (guest_cursor) {
             x -= guest_x;
@@ -380,13 +448,32 @@ static int get_mod_state(void)
     }
 }
 
+/* Send only the button change. The guest may have repositioned the
+ * pointer since the last host mouse event. */
+static bool pi4_menu_key(struct sdl2_console *scon, const SDL_KeyboardEvent *key)
+{
+    bool down = key->type == SDL_KEYDOWN;
+
+    if (!pi4_free_tablet || !qemu_console_is_graphic(scon->dcl.con) ||
+        (key->keysym.scancode != SDL_SCANCODE_APPLICATION &&
+         key->keysym.scancode != SDL_SCANCODE_MENU)) {
+        return false;
+    }
+    if (!key->repeat && down != scon->menu_key_down) {
+        scon->menu_key_down = down;
+        sdl_send_buttons(scon, scon->tablet_buttons);
+        qemu_input_event_sync();
+    }
+    return true;
+}
+
 static void handle_keydown(SDL_Event *ev)
 {
     int win;
     struct sdl2_console *scon = get_scon_from_window(ev->key.windowID);
     int gui_key_modifier_pressed = get_mod_state();
 
-    if (!scon) {
+    if (!scon || pi4_menu_key(scon, &ev->key)) {
         return;
     }
 
@@ -473,7 +560,7 @@ static void handle_keyup(SDL_Event *ev)
 {
     struct sdl2_console *scon = get_scon_from_window(ev->key.windowID);
 
-    if (!scon) {
+    if (!scon || pi4_menu_key(scon, &ev->key)) {
         return;
     }
 
@@ -505,6 +592,18 @@ static void handle_mousemotion(SDL_Event *ev)
         return;
     }
 
+    if (pi4_free_tablet && !scon->opengl &&
+        qemu_input_is_absolute(scon->dcl.con)) {
+        x = ev->motion.x;
+        y = ev->motion.y;
+        if (!pi4_mouse_position(scon, &x, &y) && !scon->tablet_buttons) {
+            return;
+        }
+        scon->tablet_x = x;
+        scon->tablet_y = y;
+        sdl_send_mouse_event(scon, 0, 0, x, y, scon->tablet_buttons);
+        return;
+    }
     SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
     if (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
         max_x = scr_w - 1;
@@ -543,6 +642,34 @@ static void handle_mousebutton(SDL_Event *ev)
     }
 
     bev = &ev->button;
+    if (pi4_free_tablet && !scon->opengl &&
+        qemu_input_is_absolute(scon->dcl.con)) {
+        uint32_t bit;
+        bool inside;
+
+        if (bev->button < 1 || bev->button > SDL_BUTTON_X2) {
+            return;
+        }
+        bit = SDL_BUTTON(bev->button);
+        x = bev->x;
+        y = bev->y;
+        inside = pi4_mouse_position(scon, &x, &y);
+        if (ev->type == SDL_MOUSEBUTTONDOWN) {
+            if (!inside) {
+                return;
+            }
+            scon->tablet_buttons |= bit;
+        } else if (scon->tablet_buttons & bit) {
+            scon->tablet_buttons &= ~bit;
+        } else {
+            return;
+        }
+        scon->tablet_x = x;
+        scon->tablet_y = y;
+        sdl_send_mouse_event(scon, 0, 0, x, y, scon->tablet_buttons);
+        return;
+    }
+
     SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
     x = (int64_t)bev->x * surface_width(scon->surface) / scr_w;
     y = (int64_t)bev->y * surface_height(scon->surface) / scr_h;
@@ -597,6 +724,20 @@ static void handle_windowevent(SDL_Event *ev)
 
     if (!scon) {
         return;
+    }
+
+    if (pi4_free_tablet && ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST &&
+        (scon->tablet_buttons || scon->menu_key_down)) {
+        scon->menu_key_down = false;
+        scon->tablet_buttons = 0;
+        sdl_send_buttons(scon, 0);
+        qemu_input_event_sync();
+    } else if (pi4_free_tablet && scon->tablet_buttons &&
+               ev->window.event == SDL_WINDOWEVENT_LEAVE) {
+        /* Auto-grab is disabled. A button-up outside may go elsewhere. */
+        scon->tablet_buttons = 0;
+        sdl_send_buttons(scon, 0);
+        qemu_input_event_sync();
     }
 
     switch (ev->window.event) {
@@ -697,6 +838,21 @@ void sdl2_poll_events(struct sdl2_console *scon)
             }
             break;
         case SDL_MOUSEMOTION:
+            if (pi4_free_tablet && qemu_input_is_absolute(scon->dcl.con)) {
+                SDL_Event next;
+                /* Merge consecutive positions only, never cross a button,
+                 * keyboard, window or other device event. */
+                while (SDL_PeepEvents(&next, 1, SDL_PEEKEVENT, SDL_FIRSTEVENT,
+                                      SDL_LASTEVENT) == 1 &&
+                       next.type == SDL_MOUSEMOTION &&
+                       ev->motion.windowID == next.motion.windowID &&
+                       ev->motion.which == next.motion.which &&
+                       ev->motion.state == next.motion.state) {
+                    if (!SDL_PollEvent(ev)) {
+                        break;
+                    }
+                }
+            }
             idle = 0;
             handle_mousemotion(ev);
             break;
@@ -714,6 +870,31 @@ void sdl2_poll_events(struct sdl2_console *scon)
             break;
         default:
             break;
+        }
+    }
+
+    if (pi4_free_tablet) {
+        pi4_pointer_visibility(scon);
+        if (scon->direct) {
+            uint32_t flags = SDL_GetWindowFlags(scon->real_window);
+            int64_t now = g_get_monotonic_time();
+
+            /* A tablet report has to reach the guest and the resulting
+             * cursor update has to come back. Keep both polls short across
+             * an input burst, including the gap between button events. */
+            if (!idle) {
+                scon->active_until_us = now + 150000;
+            }
+            if (flags & SDL_WINDOW_MINIMIZED) {
+                scon->dcl.update_interval = 250;
+            } else if (!(flags & SDL_WINDOW_INPUT_FOCUS)) {
+                scon->dcl.update_interval = 30;
+            } else if (now < scon->active_until_us) {
+                scon->dcl.update_interval = scon->tablet_buttons ? 8 : 4;
+            } else {
+                scon->dcl.update_interval = 16;
+            }
+            return;
         }
     }
 
@@ -926,6 +1107,10 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
 #endif
     SDL_SetHint(SDL_HINT_WINDOWS_NO_CLOSE_ON_ALT_F4, "1");
     sdl2_set_hint_x11_force_egl();
+    pi4_free_tablet = g_strcmp0(g_getenv("PI4_WSL_TABLET"), "1") == 0;
+    if (pi4_free_tablet) {
+        SDL_SetHint("SDL_MOUSE_AUTO_CAPTURE", "0");
+    }
     SDL_EnableScreenSaver();
     memset(&info, 0, sizeof(info));
     SDL_VERSION(&info.version);

@@ -1,4 +1,4 @@
-# Pi4Emu 0.1.2 licences and source
+# Pi4Emu 0.1.3 licences and source
 
 ## Emulator and Windows tools
 
@@ -6,7 +6,7 @@ Pi4Emu builds on QEMU and Alban Read's RISC OS QEMU A72 work. The QEMU emulator 
 
 Original Pi4Emu Windows launcher, Control Bridge and packaging code is released under the GNU General Public License, version 2 or any later version (GPL-2.0-or-later). The QEMU tree's default for otherwise unmarked source applies to the guest module sources as well. File-specific notices take precedence. The programs come without warranty to the extent permitted by law.
 
-The repository includes the full GPL version 2 text in [LICENSE](LICENSE) and [COPYING](COPYING). [COPYING.LIB](COPYING.LIB) contains the GNU Lesser General Public License version 2.1. In the v0.1.2 Windows ZIP, Pi4-Studio/LICENSE contains the original QEMU notes and Pi4-Studio/COPYING and Pi4-Studio/COPYING.LIB contain the full licence texts.
+The repository includes the full GPL version 2 text in [LICENSE](LICENSE) and [COPYING](COPYING). [COPYING.LIB](COPYING.LIB) contains the GNU Lesser General Public License version 2.1. In the v0.1.3 Windows ZIP, Pi4-Studio/LICENSE contains the original QEMU notes and Pi4-Studio/COPYING and Pi4-Studio/COPYING.LIB contain the full licence texts.
 
 ## RISC OS
 
@@ -20,5 +20,7 @@ The Windows ZIP includes the individual notices in Pi4-Studio/licenses. These co
 
 ## Source for this version
 
-* [Pi4Emu v0.1.2 source](https://github.com/riscosbits/Pi4Emu/tree/v0.1.2) includes QEMU, Windows tools, guest modules and build scripts. See [the Windows build guide](https://github.com/riscosbits/Pi4Emu/blob/v0.1.2/riscos-pi4/windows-studio/BUILD-Studio.md).
-* [Release assets](https://github.com/riscosbits/Pi4Emu/releases/tag/v0.1.2) include Pi4Emu-v0.1.2-Runtime-Sources.zip. This contains original [MSYS2 source packages](https://repo.msys2.org/mingw/sources/) and signatures for GLib 2.86.3-1, gettext 0.26-2, libiconv 1.18-1 and ncurses 6.5.20250927-2. Each source package includes the MSYS2 build recipe and patches.
+* [Pi4Emu v0.1.3 source](https://github.com/riscosbits/Pi4Emu/tree/v0.1.3) includes QEMU, Windows tools, guest modules and build scripts. See [the Windows build guide](https://github.com/riscosbits/Pi4Emu/blob/v0.1.3/riscos-pi4/windows-studio/BUILD-Studio.md).
+* [Release assets](https://github.com/riscosbits/Pi4Emu/releases/tag/v0.1.3) include Pi4Emu-v0.1.3-Runtime-Sources.zip. This contains original [MSYS2 source packages](https://repo.msys2.org/mingw/sources/) and signatures for GLib 2.86.3-1, gettext 0.26-2, libiconv 1.18-1 and ncurses 6.5.20250927-2. Each source package includes the MSYS2 build recipe and patches.
+
+* [Linux software notices](riscos-pi4/linux-x64/LICENCES.md) accompany the Linux packages. The release includes the corresponding Pi4Emu-v0.1.3-Linux-Sources.tar.gz archive, with pinned subprojects. See the [Windows build guide](riscos-pi4/windows-studio/BUILD-Studio.md) for the Windows source snapshot.

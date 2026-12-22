@@ -35,7 +35,7 @@ typedef struct CPUJumpCache {
         TranslationBlock *tb;
         vaddr pc;
     } array[TB_JMP_CACHE_SIZE];
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
     /* A second, cold way for the single-threaded fixed-PC A32 case.
      * Absolute translations already contain their full virtual PC.
      * Keep the primary array layout used by generated code unchanged. */
@@ -59,7 +59,7 @@ typedef struct CPUJumpCache {
 #endif
 } CPUJumpCache;
 
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
 static inline uint64_t tb_jmp_page_bit(vaddr pc)
 {
     /* Bits independent of the group hash for 4 KiB pages. */
@@ -70,7 +70,7 @@ static inline uint64_t tb_jmp_page_bit(vaddr pc)
 static inline void tb_jmp_cache_clear_slot(CPUJumpCache *jc, unsigned h)
 {
     qatomic_set(&jc->array[h].tb, NULL);
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
     qatomic_set(&jc->victim[h], NULL);
 #endif
 }

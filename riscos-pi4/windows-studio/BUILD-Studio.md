@@ -130,6 +130,21 @@ $csc="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 Check the guest copy and the printed digest. Time stamps change the checksum on a fresh preparation. Install the verified `Lab.qcow2` under `Persistent-kit\Pi4-Studio-lab.qcow2` in a new installation and set the corresponding digest in `studio\Lab.cs` before rebuilding the launcher. Keep these local overlays and their backing files private.
 
+### Windows 0.1.3 release
+
+The source tag v0.1.3 combines the ports. The Windows release was built
+from the v0.1.2 engine with the HostNet DNS and Direct3D Menu key changes.
+For that precise source, extract a clean copy of the v0.1.2 tag and run
+`git apply /path/to/Pi4Emu-v0.1.3-Windows.patch` from its root. The patch
+is included in both Windows ZIPs. It also covers the launcher and guide.
+The earlier GPL text change and README edit did not affect the engine.
+
+Use the 0.1.2 CPU and graphics build procedure below. Set the compiler
+option `-ffile-prefix-map` for local source paths or use relative paths
+for diagnostic strings. Run `studio/build.ps1` to build the launcher and
+Control Bridge. The original libraries, ROM and clean SD layers are
+unchanged. Use a fresh extraction when testing the complete ZIP.
+
 ### Windows 0.1.2 release
 
 Use the v0.1.2 source tag. Build the engine with the CPU, graphics and training

@@ -16,7 +16,9 @@ internal sealed class Window : PanelForm {
     readonly List<Control> debugButtons=new List<Control>();
     readonly Color selected=Color.FromArgb(41,70,89);
     const string LogName="Pi4-last.log";
-    ComboBox rom,memory,mode,refresh,order;
+    ComboBox rom,memory,mode,refresh,order,dnsMode;
+    TextBox dnsAddress;
+    Label dnsNote,dnsDetected;
     CheckBox sound,network,control,relative,redraw,fileRam;
     Label state,summary,driveInfo,bridgeInfo,capacity,baseLabel;
     string baseImage;
@@ -106,7 +108,7 @@ internal sealed class Window : PanelForm {
     }
     void MachinePage() {
         Panel p=pages[0];
-        Note(p,"Save hardware and display settings separately for each ROM.",28,60,550,30);
+        Note(p,"Settings are saved per ROM. Use Configure → Screen → Set for a persistent mode.",28,60,550,30);
         LabelAt(p,"RISC OS ROM",28,106,535,24,10,true);
         rom=Choices(p,28,135,548);
         rom.SelectedIndexChanged+=delegate { Describe(); };
@@ -119,14 +121,41 @@ internal sealed class Window : PanelForm {
         mode=Choices(p,28,285,265,"RISC OS default");
         for (int i=1;i<Settings.Sizes.Length;i++) mode.Items.Add(Settings.Sizes[i].Replace("x"," × "));
         order=Choices(p,310,285,266,"Automatic","Normal","Swap red and blue");
-        Panel tip=Area(p,Pale,28,334,548,91);
-        LabelAt(tip,"Keep the desktop size between sessions",14,6,514,25,9.5F,true);
-        Note(tip,"Use Configure → Screen → Set in RISC OS. A saved resolution takes priority over Native. Smaller windows fit the whole desktop with square pixels.",14,32,516,54);
+        LabelAt(p,"DNS server",28,332,265,25,10,true);
+        LabelAt(p,"IPv4 address",310,332,266,25,10,true);
+        dnsMode=Choices(p,28,362,265,"Automatic (Windows)","Manual IPv4","Use SD card");
+        dnsAddress=Place(p,new TextBox{MaxLength=15},310,362,266,29);
+        dnsDetected=LabelAt(p,"",310,362,266,27,10,true);
+        dnsDetected.BackColor=Pale;
+        dnsDetected.Padding=new Padding(5,0,0,0);
+        dnsAddress.AccessibleName="DNS server IPv4 address";
+        dnsMode.AccessibleName="DNS server mode";
+        dnsNote=Note(p,"",28,394,548,43);
         sound=Option(p,"Sound",28,446,120);
         network=Option(p,"HostNet sockets",154,446,179);
+        dnsMode.SelectedIndexChanged+=delegate { RefreshDns(); };
+        network.CheckedChanged+=delegate { RefreshDns(); };
         control=Option(p,"Enable Control Bridge",340,446,240);
         control.CheckedChanged+=delegate { UpdateState(); };
         idleOnly.Add(p);
+    }
+    void RefreshDns() {
+        bool manual=dnsMode.SelectedIndex==1;
+        dnsMode.Enabled=network.Checked;
+        dnsAddress.Enabled=network.Checked && manual;
+        dnsAddress.Visible=manual;
+        dnsDetected.Visible=!manual;
+        dnsDetected.Text=network.Checked ? "From RISC OS" : "HostNet off";
+        if (!network.Checked) dnsNote.Text="Enable HostNet sockets to use the Windows network.";
+        else if (manual) dnsNote.Text="Enter the IPv4 DNS server for your network. This overrides the supplied SD’s default DNS destination only.";
+        else if (dnsMode.SelectedIndex==2) dnsNote.Text="Use the resolver configured in RISC OS without forwarding it to a different address.";
+        else {
+            string ip=HostDns.Automatic();
+            dnsDetected.Text=ip??"Using SD setting";
+            dnsNote.Text=ip==null
+                ? "Windows has no available IPv4 DNS server on the default route. Using the SD setting. You can choose Manual IPv4."
+                : "Checked each time you start. If you set a different resolver inside RISC OS, that address takes priority.";
+        }
     }
     void StoragePage() {
         Panel p=pages[1];
@@ -253,7 +282,10 @@ internal sealed class Window : PanelForm {
         mode.SelectedIndex=Array.IndexOf(Settings.Sizes,s.Mode);
         refresh.SelectedIndex=s.Refresh==60?0:1;
         order.SelectedIndex=Array.IndexOf(new[]{"Auto","Normal","Swap"},s.Colours);
+        dnsAddress.Text=s.DnsAddress??"";
+        dnsMode.SelectedIndex=Array.IndexOf(new[]{"Auto","Manual","SD"},s.DnsMode);
         sound.Checked=s.Sound;network.Checked=s.Network;control.Checked=s.Bridge;
+        RefreshDns();
         redraw.Checked=s.FullCopy;relative.Checked=s.RelativePC;
         fileRam.Checked=s.FileRam;
         summary.Text=p.Title;
@@ -266,6 +298,7 @@ internal sealed class Window : PanelForm {
         return new Settings { Profile=Selected.Id,Memory=new[]{2,4,8}[memory.SelectedIndex],
             Refresh=refresh.SelectedIndex==0?60:30,Mode=Settings.Sizes[mode.SelectedIndex],
             Colours=new[]{"Auto","Normal","Swap"}[order.SelectedIndex],Sound=sound.Checked,
+            DnsMode=new[]{"Auto","Manual","SD"}[dnsMode.SelectedIndex],DnsAddress=dnsAddress.Text.Trim(),
             Network=network.Checked,Bridge=control.Checked,RelativePC=relative.Checked,FullCopy=redraw.Checked,FileRam=fileRam.Checked,
             BaseImage=baseImage };
     }

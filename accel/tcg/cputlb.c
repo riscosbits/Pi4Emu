@@ -157,7 +157,7 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
     }
 
     i0 = tb_jmp_cache_hash_page(page_addr);
-#ifdef _WIN64
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
     if (TARGET_PAGE_BITS == 12 && tcg_cflags_has(cpu, CF_A32_FAST)) {
         unsigned group = i0 >> TB_JMP_PAGE_BITS;
 
@@ -176,7 +176,7 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
  * can concurrently remove TBs but cannot publish a new entry. */
 static void tlb_clear_owned_jump_cache(CPUState *cpu)
 {
-#ifdef _WIN64
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
     CPUJumpCache *jc = cpu->tb_jmp_cache;
 
     if (jc && tcg_cflags_has(cpu, CF_A32_FAST)) {
@@ -2870,7 +2870,7 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
     bool crosspage;
 
     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
-#if defined(_WIN64) && defined(__x86_64__)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && defined(__x86_64__)
     /*
      * RISC OS often keeps data on the same page as code. An aligned
      * word store then exits generated code with a valid write mapping

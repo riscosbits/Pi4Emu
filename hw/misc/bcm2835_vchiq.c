@@ -1175,17 +1175,11 @@ static void vchiq_parse_guest_messages(BCM2835VchiqState *s)
             uint32_t fourcc = vchiq_ld(s, hdr + VCHIQ_MSG_HDR_SIZE);
             uint32_t srcport = VCHIQ_MSG_SRCPORT(msgid);
             /*
-             * Accepting 'DISP' tells HWP_Init the GPU owns the pointer
-             * overlay, so the kernel stops drawing its own -- but only
-             * ui/metal and ui/dx11 actually composite VchiqCursor onto
-             * the screen.  A Linux build has neither (GTK, SDL, VNC), so
-             * there 'DISP' is refused like any unanswered service: the
-             * kernel's software pointer stays on and the arrow is drawn
-             * into the framebuffer, visible on any display (issue #2).
-             * macOS and Windows builds keep answering it.
+             * The Pi4 Linux launcher opts into host-side composition in
+             * bcm2835_fb. Other Linux front ends keep the software pointer.
              */
 #ifdef CONFIG_LINUX
-            bool disp_supported = false;
+            bool disp_supported = g_strcmp0(getenv("PI4_LINUX_CURSOR"), "1") == 0;
 #else
             bool disp_supported = true;
 #endif

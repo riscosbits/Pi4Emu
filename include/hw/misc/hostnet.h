@@ -184,6 +184,11 @@ struct HostNetState {
      * a different order. */
     int fds[HN_MAX_SOCKETS];
 
+    /* Optional alias for the default Pi4Emu SD resolver. */
+    char *dns_server;
+    uint32_t dns_address;       /* network byte order, zero disables */
+    bool dns_redirect[HN_MAX_SOCKETS];
+
     /* What the guest asked for with FIONBIO.  Every host socket is
      * non-blocking whatever this says; it decides only whether a
      * would-block is reported as EWOULDBLOCK or turned into HN_RC_RETRY

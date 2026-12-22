@@ -49,6 +49,9 @@ struct BCM2835FBState {
 
     bool lock, invalidate, pending;
     bool reverse_pixel_order;
+#ifdef CONFIG_LINUX
+    struct Pi4Overlay *overlay;
+#endif
 
     BCM2835FBConfig config;
     BCM2835FBConfig initial_config;

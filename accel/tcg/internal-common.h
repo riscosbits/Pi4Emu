@@ -163,7 +163,7 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr);
 
 void tcg_get_stats(AccelState *accel, GString *buf);
 
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
 const void *tcg_lookup_after_miss(CPUState *cpu, TCGTBCPUState s, unsigned h);
 #endif
 

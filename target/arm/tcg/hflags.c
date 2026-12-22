@@ -13,7 +13,7 @@
 #include "exec/translation-block.h"
 #include "accel/tcg/cpu-ops.h"
 #include "cpregs.h"
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
 #include "exec/log.h"
 #include "accel/tcg/tb-hash.h"
 #include "accel/tcg/internal-common.h"
@@ -771,7 +771,7 @@ TCGTBCPUState arm_get_tb_cpu_state(CPUState *cs)
     return arm_tb_state(cs);
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
 /*
  * Win64 returns the TB state in memory through a hidden argument.
  * Keep state construction and the jump-cache hit in one helper for
@@ -806,7 +806,7 @@ const void *HELPER(arm_lookup_tb_ptr)(CPUARMState *env)
                tb_cflags(tb) == s.cflags)) {
         return tb->tc.ptr;
     }
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
     return tcg_lookup_after_miss(cpu, s, h);
 #else
     return HELPER(lookup_tb_ptr)(env);

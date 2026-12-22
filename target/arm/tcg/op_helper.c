@@ -76,7 +76,7 @@ void raise_exception(CPUARMState *env, uint32_t excp,
     cpu_loop_exit(env_cpu(env));
 }
 
-#ifdef _WIN64
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
 void HELPER(arm_prepare_svc)(CPUARMState *env, uint32_t syndrome)
 {
     prepare_exception(env, EXCP_SWI, syndrome, exception_target_el(env));

@@ -17,7 +17,23 @@ RISC OS 5.31 uses the same writable SD and [HostFS-531](HostFS-531) as the exist
 
 HostNet supplies socket access through Windows. Do not expect a DHCP lease on a virtual USB adaptor. LAN broadcast discovery for Access and ShareFS is still unverified. A working browser alone does not establish that those protocols work.
 
+## Networking and DNS
+
+Windows can keep DHCP and IPv6 enabled. HostNet uses IPv4. On **Machine**, select the ROM, tick **HostNet sockets** and choose **Start Pi 4**. Try opening http://example.com/ in NetSurf.
+
+- **Automatic (Windows)** looks up the first IPv4 DNS server on the active default route at each launch. Without an IPv4 server it falls back to the SD setting.
+- **Manual IPv4** accepts a DNS server address. Find one with `ipconfig /all` in Windows under **DNS Servers** on the active adapter.
+- **Use SD card** leaves DNS entirely to RISC OS.
+
+The launcher forwards only DNS requests to the supplied SD's default resolver, 192.168.1.254, on port 53. It leaves custom RISC OS resolver addresses alone. The command `Show Inet$Resolvers` displays the guest setting even while forwarding is active. Reopen Pi4Emu after changing networks.
+
+On the supplied card the file `SDFS::0.$.!Boot.Choices.Internet.Startup` sets the default. To override it inside RISC OS, back up the stopped card, then add a final line such as `Set Inet$Resolvers 192.168.1.1` to `SDFS::0.$.!Boot.Choices.Internet.User`. Use your own IPv4 DNS server. Restart to apply it. Remove that line to undo. Keep the original Startup intact because it loads HostFS and HostNet too.
+
+At F12, `HostNetInfo` should report a live doorbell. `Help Internet` shows HostNet 6.01 on the supplied image. These check the module and emulator link. Use NetSurf to confirm access to a website.
+
 ## Screen and input
+
+With the emulator window focused, point at an icon or window and press the keyboard Menu key (also called Application) to open its RISC OS menu. It works like the middle mouse button.
 
 **Configure → Screen → Set** in RISC OS saves a particular resolution on the SD. It takes priority over the monitor preference. **Try** previews it. Display Manager changes the current session. Use **Native → Set** to follow the Windows launcher's monitor preference. The earlier Screen plugin issue on the original 5.30 image may still occur.
 

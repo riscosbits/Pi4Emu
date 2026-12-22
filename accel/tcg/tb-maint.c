@@ -195,7 +195,7 @@ struct PageDesc {
     uintptr_t first_tb;
     /* One bit per byte. Allocated only on writes to translated pages. */
     unsigned long *code_map;
-#ifdef _WIN64
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
     /* Conservative 64-byte coverage on 4 KiB pages. This is reset
      * only when adding the first translation to an empty page. */
     uint64_t code_lines;
@@ -714,7 +714,7 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
 
     tb->page_next[n] = p->first_tb;
     page_already_protected = p->first_tb != 0;
-#ifdef _WIN64
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
     if (TARGET_PAGE_BITS == 12) {
         unsigned first = tb_page_addr0(tb) & 4095;
         uint64_t lines = UINT64_MAX;
@@ -938,7 +938,7 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
             if (qatomic_read(&jc->array[h].tb) == tb) {
                 qatomic_set(&jc->array[h].tb, NULL);
             }
-#if defined(_WIN64) && !defined(CONFIG_USER_ONLY)
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && !defined(CONFIG_USER_ONLY)
             if (qatomic_read(&jc->victim[h]) == tb) {
                 qatomic_set(&jc->victim[h], NULL);
             }
@@ -1299,7 +1299,7 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
     tb_page_addr_t page = start >> TARGET_PAGE_BITS;
     PageDesc *p = NULL;
 
-#ifdef _WIN64
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
     /*
      * Single-threaded TCG is the only producer of translations here.
      * Another thread invalidating a TB can only leave extra bits set.

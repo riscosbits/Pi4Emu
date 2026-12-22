@@ -19,6 +19,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qapi/error.h"
 #include "qemu/sockets.h"
 #include "hw/misc/hostnet.h"
 #include "hw/misc/vmchannel.h"
@@ -208,6 +209,7 @@ static int hn_alloc(HostNetState *s, int fd)
     for (i = 0; i < HN_MAX_SOCKETS; i++) {
         if (s->fds[i] < 0) {
             s->fds[i] = fd;
+            s->dns_redirect[i] = false;
             s->nonblock[i] = false;
             s->async[i] = false;
             s->woke[i] = 0;
@@ -240,6 +242,36 @@ static int hn_fd(HostNetState *s, uint32_t id)
  * bytes and never through htons().
  */
 #define HN_SA_LEN 16
+
+/*
+ * The supplied RISC OS SD sets Inet$Resolvers to 192.168.1.254.
+ * Treat just that DNS endpoint as an alias. Leave all other hosts,
+ * ports and explicitly configured RISC OS resolvers alone. Resolver
+ * checks the source address, so translate replies back on the same
+ * guest descriptor, including connected UDP and TCP fallback.
+ */
+#define HN_SD_RESOLVER 0xc0a801feU
+
+static void hn_dns_send(HostNetState *s, unsigned id, struct sockaddr_in *sa)
+{
+    if (!s->dns_address || sa->sin_port != htons(53)) {
+        return;
+    }
+    if (sa->sin_addr.s_addr == htonl(HN_SD_RESOLVER)) {
+        sa->sin_addr.s_addr = s->dns_address;
+        s->dns_redirect[id] = true;
+    } else if (sa->sin_addr.s_addr == s->dns_address) {
+        s->dns_redirect[id] = false;
+    }
+}
+
+static void hn_dns_reply(HostNetState *s, unsigned id, struct sockaddr_in *sa)
+{
+    if (s->dns_redirect[id] && sa->sin_port == htons(53) &&
+        sa->sin_addr.s_addr == s->dns_address) {
+        sa->sin_addr.s_addr = htonl(HN_SD_RESOLVER);
+    }
+}
 
 static bool hn_sa_in(uint64_t addr, uint32_t len, struct sockaddr_in *sin)
 {
@@ -605,6 +637,7 @@ static void hn_sendto(HostNetState *s, uint32_t *R, HNReply *r)
             hn_errset(r, ROS_EINVAL);
             return;
         }
+        hn_dns_send(s, R[0], &sin);
         n = sendto(fd, (char *)buf, len, hn_msgflags(R[3]),
                    (struct sockaddr *)&sin, sizeof(sin));
     } else {
@@ -656,6 +689,7 @@ static void hn_recvfrom(HostNetState *s, uint32_t *R, HNReply *r,
         return;
     }
     /* R4 is where the sender's address goes, R5 points at its length. */
+    hn_dns_reply(s, R[0], &sin);
     hn_sa_out(R[4], R[5], newform, &sin);
     hn_ok(r, (int32_t)n);
 }
@@ -709,6 +743,7 @@ static void hn_connect(HostNetState *s, uint32_t *R, HNReply *r)
         hn_errset(r, ROS_EINVAL);
         return;
     }
+    hn_dns_send(s, R[0], &sin);
     if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
         hn_ok(r, 0);
         return;
@@ -986,6 +1021,7 @@ static void hn_msg(HostNetState *s, uint32_t *R, HNReply *r,
                 hn_errset(r, ROS_EINVAL);
                 return;
             }
+            hn_dns_send(s, R[0], &sin);
             n = sendto(fd, (char *)buf, total, fl,
                        (struct sockaddr *)&sin, sizeof(sin));
         } else {
@@ -1027,6 +1063,7 @@ static void hn_msg(HostNetState *s, uint32_t *R, HNReply *r,
              * copies no more than the caller said would fit: a shorter
              * msg_name buffer than a sockaddr_in is overrun otherwise
              * (ROS_PRIVATE#32). */
+            hn_dns_reply(s, R[0], &sin);
             hn_sa_out(name, R[1] + 4, newform, &sin);
         }
         if (newform) {
@@ -1070,6 +1107,9 @@ static void hn_getname(HostNetState *s, uint32_t *R, HNReply *r,
     if (rc < 0) {
         hn_fail(r);
         return;
+    }
+    if (peer) {
+        hn_dns_reply(s, R[0], &sin);
     }
     hn_sa_out(R[1], R[2], newform, &sin);
     hn_ok(r, 0);
@@ -1692,6 +1732,18 @@ static void hostnet_realize(DeviceState *dev, Error **errp)
     HostNetState *s = HOSTNET(dev);
     int i;
 
+    if (s->dns_server) {
+        struct in_addr address;
+
+        if (inet_pton(AF_INET, s->dns_server, &address) != 1 ||
+            !ntohl(address.s_addr) || (ntohl(address.s_addr) >> 24) >= 224) {
+            error_setg(errp, "HostNet requires a unicast IPv4 DNS address");
+            return;
+        }
+        if (address.s_addr != htonl(HN_SD_RESOLVER)) {
+            s->dns_address = address.s_addr;
+        }
+    }
     for (i = 0; i < HN_MAX_SOCKETS; i++) {
         s->fds[i] = -1;
     }
@@ -1707,6 +1759,7 @@ static const Property hostnet_props[] = {
      * riscos-pi4/tools/rom.py.
      */
     DEFINE_PROP_BOOL("sockets", HostNetState, enabled, false),
+    DEFINE_PROP_STRING("dns", HostNetState, dns_server),
 };
 
 static const VMStateDescription hostnet_vmstate = {

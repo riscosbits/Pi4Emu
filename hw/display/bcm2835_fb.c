@@ -36,6 +36,10 @@
 #include "monitor/hmp.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#ifdef CONFIG_LINUX
+#include <math.h>
+#include "hw/misc/bcm2835_vchiq.h"
+#endif
 
 #define DEFAULT_VCRAM_SIZE 0x4000000
 #define BCM2835_FB_OFFSET  0x00100000
@@ -54,6 +58,92 @@ static void fb_invalidate_display(void *opaque)
     s->invalidate = true;
 }
 
+#ifdef CONFIG_LINUX
+/*
+ * RISC OS's software pointer saves and restores a rectangle in guest RAM.
+ * An accelerated SpriteV plot can bypass that protocol. Accept the same
+ * DISP pointer as DX11 and draw it only on the host's console surface.
+ * The save area belongs to this display and is never migrated.
+ */
+typedef struct Pi4Overlay {
+    int x, y, w, h;
+    uint32_t generation;
+    uint32_t *under;
+    size_t capacity;
+    bool paint, narrow;
+    int left, top, right, bottom;
+    uint32_t scratch[XRES_MAX];
+    uint32_t palette[256];
+    unsigned skip_bits;
+} Pi4Overlay;
+
+/* The palette lives outside the framebuffer dirty range. A palette-only
+ * change still requires a repaint. Read it once per refresh, avoiding a
+ * physical memory lookup for each pixel of the 256-colour desktop. */
+static bool overlay_indexed(uint32_t depth)
+{
+    return depth == 1 || depth == 2 || depth == 4 || depth == 8;
+}
+
+static bool overlay_palette(BCM2835FBState *s)
+{
+    uint8_t raw[256 * 4];
+    uint32_t *palette = s->overlay->palette;
+    unsigned entries = 1u << s->config.bpp;
+    bool changed = false;
+
+    if (address_space_read(&s->dma_as, s->vcram_base, MEMTXATTRS_UNSPECIFIED,
+                           raw, entries * 4) != MEMTX_OK) {
+        return false;
+    }
+    for (unsigned i = 0; i < entries; i++) {
+        uint32_t value = bswap32(ldl_le_p(raw + i * 4)) >> 8;
+        changed |= value != palette[i];
+        palette[i] = value;
+    }
+    return changed;
+}
+
+static void overlay_restore(Pi4Overlay *o, DisplaySurface *ds)
+{
+    for (int y = 0; y < o->h; y++) {
+        memcpy(surface_data(ds) + (o->y + y) * surface_stride(ds) + o->x * 4,
+               o->under + y * o->w, o->w * 4);
+    }
+}
+
+/*
+ * VGA dirty pages are 4 KB, frequently spanning a whole small window.
+ * Compare after conversion so padding changes don't force a repaint.
+ * Scan unchanged edges a cache line at a time on wide desktops.
+ */
+static void overlay_damage(Pi4Overlay *o, uint32_t *dst, int width, int y)
+{
+    int lo = 0, hi = width;
+
+    while (hi - lo >= 16 && !memcmp(dst + lo, o->scratch + lo, 64)) {
+        lo += 16;
+    }
+    while (lo < hi && dst[lo] == o->scratch[lo]) {
+        lo++;
+    }
+    if (lo == hi) {
+        return;
+    }
+    while (hi - lo >= 16 && !memcmp(dst + hi - 16, o->scratch + hi - 16, 64)) {
+        hi -= 16;
+    }
+    while (dst[hi - 1] == o->scratch[hi - 1]) {
+        hi--;
+    }
+    memcpy(dst + lo, o->scratch + lo, (hi - lo) * 4);
+    o->left = MIN(o->left, lo);
+    o->right = MAX(o->right, hi);
+    o->top = MIN(o->top, y);
+    o->bottom = MAX(o->bottom, y + 1);
+}
+#endif
+
 static void draw_line_src16(void *opaque, uint8_t *dst, const uint8_t *src,
                             int width, int deststep)
 {
@@ -64,6 +154,77 @@ static void draw_line_src16(void *opaque, uint8_t *dst, const uint8_t *src,
     DisplaySurface *surface = qemu_console_surface(s->con);
     int bpp = surface_bits_per_pixel(surface);
     bool swap_rb = !bcm2835_fb_display_order(s, &s->config);
+
+#ifdef CONFIG_LINUX
+    Pi4Overlay *o = s->overlay;
+    int y = 0;
+
+    if (o && (o->narrow || (!o->paint && o->h))) {
+        y = (dst - (uint8_t *)surface_data(surface)) / surface_stride(surface);
+        if (!o->paint && y >= o->y && y < o->y + o->h) {
+            overlay_restore(o, surface);
+            o->paint = true;
+        }
+    }
+
+    if (o && bpp == 32 && deststep == 0 &&
+        (overlay_indexed(s->config.bpp) || s->config.bpp == 16)) {
+        unsigned depth = s->config.bpp;
+        uint32_t *out = o->narrow ? o->scratch : (uint32_t *)dst;
+
+        if (depth == 16) {
+            /* Expand RGB565 over the full 0..255 range, like DX11. */
+            for (int x = 0; x < width; x++) {
+                uint16_t v = lduw_le_p(src + 2 * x);
+                r = ((v >> 11) & 31) * 255 / 31;
+                g = ((v >> 5) & 63) * 255 / 63;
+                b = (v & 31) * 255 / 31;
+                out[x] = rgb_to_pixel32(r, g, b);
+            }
+        } else if (depth == 8) {
+            for (int x = 0; x < width; x++) {
+                out[x] = o->palette[src[x]];
+            }
+        } else {
+            unsigned mask = (1u << depth) - 1;
+            unsigned bit = o->skip_bits;
+            for (int x = 0; x < width; x++, bit += depth) {
+                unsigned index = (src[bit >> 3] >> (bit & 7)) & mask;
+                out[x] = o->palette[index];
+            }
+        }
+        if (o->narrow) {
+            overlay_damage(o, (uint32_t *)dst, width, y);
+        }
+        return;
+    }
+#endif
+
+    /* Common 32-bit SDL surface. Select conversion once per row,
+     * retaining the padding byte and RGB order of rgb_to_pixel32. */
+    if (s->config.bpp == 32 && bpp == 32 && deststep == 0) {
+        uint32_t *out = (uint32_t *)dst;
+#ifdef CONFIG_LINUX
+        if (o && o->narrow) {
+            out = o->scratch;
+        }
+#endif
+        if (swap_rb) {
+            for (int x = 0; x < width; x++) {
+                out[x] = ldl_le_p(src + 4 * x) & 0xffffff;
+            }
+        } else {
+            for (int x = 0; x < width; x++) {
+                out[x] = bswap32(ldl_le_p(src + 4 * x)) >> 8;
+            }
+        }
+#ifdef CONFIG_LINUX
+        if (o && o->narrow) {
+            overlay_damage(o, (uint32_t *)dst, width, y);
+        }
+#endif
+        return;
+    }
 
     while (width--) {
         switch (s->config.bpp) {
@@ -85,10 +246,9 @@ static void draw_line_src16(void *opaque, uint8_t *dst, const uint8_t *src,
             src += 2;
             break;
         case 24:
-            rgb888 = ldl_le_p(src);
-            r = (rgb888 >> 0) & 0xff;
-            g = (rgb888 >> 8) & 0xff;
-            b = (rgb888 >> 16) & 0xff;
+            r = src[0];
+            g = src[1];
+            b = src[2];
             src += 3;
             break;
         case 32:
@@ -152,6 +312,82 @@ static bool fb_use_offsets(BCM2835FBConfig *config)
         config->yres_virtual > config->yres;
 }
 
+#ifdef CONFIG_LINUX
+static uint32_t overlay_blend(uint32_t fg, uint32_t bg)
+{
+    unsigned a = fg >> 24;
+    uint32_t rgb = 0;
+
+    if (!a) {
+        return bg;
+    }
+    if (a == 255) {
+        return fg & 0xffffff;
+    }
+    for (int i = 0; i <= 16; i += 8) {
+        unsigned c = ((fg >> i) & 255) * a + ((bg >> i) & 255) * (255 - a);
+        rgb |= ((c + 127) / 255) << i;
+    }
+    return rgb;
+}
+
+static void overlay_draw(Pi4Overlay *o, DisplaySurface *ds, const VchiqCursor *c)
+{
+    int fw = surface_width(ds), fh = surface_height(ds);
+    double dw = c->disp_w ? c->disp_w : fw;
+    double dh = c->disp_h ? c->disp_h : fh;
+    double scale = MIN(dw / fw, dh / fh);
+    double left = (c->x - (dw - fw * scale) * 0.5) / scale;
+    double top = (c->y - (dh - fh * scale) * 0.5) / scale;
+    double w = c->w / scale, h = c->h / scale;
+    size_t count;
+
+    o->w = o->h = 0;
+    o->generation = c->generation;
+    if (!c->visible || !c->img_w || !c->img_h ||
+        c->img_w > VCHIQ_DISP_SPRITE_MAX || c->img_h > VCHIQ_DISP_SPRITE_MAX ||
+        w <= 0 || h <= 0 || w > 512 || h > 512 ||
+        left >= fw || top >= fh || left + w <= 0 || top + h <= 0) {
+        return;
+    }
+    o->x = MAX(0, (int)floor(left + 0.5));
+    o->y = MAX(0, (int)floor(top + 0.5));
+    o->w = MIN(fw, (int)floor(left + w + 0.5)) - o->x;
+    o->h = MIN(fh, (int)floor(top + h + 0.5)) - o->y;
+    count = o->w * o->h;
+    if (!count) {
+        o->w = o->h = 0;
+        return;
+    }
+    if (count > o->capacity) {
+        o->under = g_renew(uint32_t, o->under, count);
+        o->capacity = count;
+    }
+    for (int y = 0; y < o->h; y++) {
+        uint32_t *row = (uint32_t *)(surface_data(ds) +
+                        (o->y + y) * surface_stride(ds)) + o->x;
+        int sy = MIN((int)((o->y + y + 0.5 - top) * c->img_h / h),
+                     (int)c->img_h - 1);
+        memcpy(o->under + y * o->w, row, o->w * 4);
+        for (int x = 0; x < o->w; x++) {
+            int sx = MIN((int)((o->x + x + 0.5 - left) * c->img_w / w),
+                         (int)c->img_w - 1);
+            row[x] = overlay_blend(c->argb[sy * c->img_w + sx], row[x]);
+        }
+    }
+}
+
+static void bcm2835_fb_finalize(Object *obj)
+{
+    Pi4Overlay *o = BCM2835_FB(obj)->overlay;
+    if (o) {
+        g_free(o->under);
+        g_free(o);
+    }
+}
+#endif
+
+
 static bool fb_update_display(void *opaque)
 {
     BCM2835FBState *s = opaque;
@@ -162,7 +398,7 @@ static bool fb_update_display(void *opaque)
     int dest_width = 0;
     uint32_t xoff = 0, yoff = 0;
 
-    if (s->lock || !s->config.xres) {
+    if (s->lock || !s->config.xres || !s->config.yres) {
         return true;
     }
 
@@ -196,6 +432,26 @@ static bool fb_update_display(void *opaque)
         break;
     }
 
+#ifdef CONFIG_LINUX
+    if (s->overlay) {
+        unsigned depth = s->config.bpp;
+
+        if (overlay_indexed(depth) && overlay_palette(s)) {
+            s->invalidate = true;
+        }
+        if (overlay_indexed(depth) || depth == 16 || depth == 24 || depth == 32) {
+            /* Mailbox offsets are in pixels, including packed modes. */
+            if (s->config.xres_virtual <= s->config.xres) {
+                xoff = 0;
+            }
+            if (s->config.yres_virtual <= s->config.yres) {
+                yoff = 0;
+            }
+            s->overlay->skip_bits = (xoff * depth) & 7;
+            xoff = (xoff * depth) >> 3;
+        }
+    }
+#endif
     if (s->invalidate) {
         hwaddr base = s->config.base + xoff + (hwaddr)yoff * src_width;
         framebuffer_update_memory_section(&s->fbsection, s->dma_mr,
@@ -203,11 +459,76 @@ static bool fb_update_display(void *opaque)
                                           s->config.yres, src_width);
     }
 
+#ifdef CONFIG_LINUX
+    Pi4Overlay *o = s->overlay;
+    VchiqCursor cursor = { 0 };
+    bool compose = o && surface_bits_per_pixel(surface) == 32 &&
+                   surface_width(surface) == s->config.xres &&
+                   surface_height(surface) == s->config.yres &&
+                   s->fbsection.mr && bcm2835_vchiq_get_cursor(&cursor);
+    int x0 = s->config.xres, x1 = 0, y0 = s->config.yres, y1 = 0;
+
+    if (o) {
+        surface->flags &= ~QEMU_CURSOR_COMPOSITED;
+        o->paint = !compose || s->invalidate || cursor.generation != o->generation;
+        o->narrow = compose && !s->invalidate &&
+                    (s->config.bpp == 32 || s->config.bpp == 16 ||
+                     overlay_indexed(s->config.bpp)) &&
+                    s->config.xres <= XRES_MAX &&
+                    surface_stride(surface) == dest_width;
+        o->left = x0;
+        o->right = o->bottom = 0;
+        o->top = y0;
+        if (!compose || s->invalidate) {
+            o->w = o->h = 0;
+        } else if (o->paint && o->h) {
+            overlay_restore(o, surface);
+            x0 = o->x;
+            x1 = o->x + o->w;
+            y0 = o->y;
+            y1 = o->y + o->h;
+        }
+    }
+#endif
     framebuffer_update_display(surface, &s->fbsection,
                                s->config.xres, s->config.yres,
                                src_width, dest_width, 0, s->invalidate,
                                draw_line_src16, s, &first, &last);
 
+#ifdef CONFIG_LINUX
+    if (compose) {
+        bool moved = cursor.generation != o->generation;
+
+        if (o->paint) {
+            overlay_draw(o, surface, &cursor);
+        }
+        if (o->h) {
+            surface->flags |= QEMU_CURSOR_COMPOSITED;
+        }
+        if (moved && o->h) {
+            x0 = MIN(x0, o->x);
+            x1 = MAX(x1, o->x + o->w);
+            y0 = MIN(y0, o->y);
+            y1 = MAX(y1, o->y + o->h);
+        }
+        if (o->narrow) {
+            x0 = MIN(x0, o->left);
+            x1 = MAX(x1, o->right);
+            y0 = MIN(y0, o->top);
+            y1 = MAX(y1, o->bottom);
+        } else if (first >= 0) {
+            x0 = 0;
+            x1 = s->config.xres;
+            y0 = MIN(y0, first);
+            y1 = MAX(y1, last + 1);
+        }
+        if (x1 > x0 && y1 > y0) {
+            qemu_console_update(s->con, x0, y0, x1 - x0, y1 - y0);
+        }
+        s->invalidate = false;
+        return true;
+    }
+#endif
     if (first >= 0) {
         qemu_console_update(s->con, 0, first, s->config.xres, last - first + 1);
     }
@@ -595,6 +916,11 @@ static void bcm2835_fb_realize(DeviceState *dev, Error **errp)
 
     bcm2835_fb_reset(dev);
 
+#ifdef CONFIG_LINUX
+    if (g_strcmp0(getenv("PI4_LINUX_CURSOR"), "1") == 0) {
+        s->overlay = g_new0(Pi4Overlay, 1);
+    }
+#endif
     s->con = qemu_graphic_console_create(dev, 0, &vgafb_ops, s);
     qemu_console_resize(s->con, s->config.xres, s->config.yres);
 }
@@ -655,6 +981,9 @@ static const TypeInfo bcm2835_fb_info = {
     .instance_size = sizeof(BCM2835FBState),
     .class_init    = bcm2835_fb_class_init,
     .instance_init = bcm2835_fb_init,
+#ifdef CONFIG_LINUX
+    .instance_finalize = bcm2835_fb_finalize,
+#endif
 };
 
 static void bcm2835_fb_register_types(void)

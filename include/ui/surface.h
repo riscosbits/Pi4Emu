@@ -13,6 +13,7 @@
 
 #define QEMU_ALLOCATED_FLAG     0x01
 #define QEMU_PLACEHOLDER_FLAG   0x02
+#define QEMU_CURSOR_COMPOSITED  0x04 /* host surface contains guest pointer */
 
 typedef struct DisplaySurface {
     pixman_image_t *image;

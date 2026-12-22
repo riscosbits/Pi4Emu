@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
 DEF_HELPER_FLAGS_1(arm_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
 #endif
 DEF_HELPER_FLAGS_1(sxtb16, TCG_CALL_NO_RWG_SE, i32, i32)
@@ -1133,6 +1133,6 @@ DEF_HELPER_FLAGS_4(gvec_luti2_h, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
 DEF_HELPER_FLAGS_4(gvec_luti4_b, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
 DEF_HELPER_FLAGS_4(gvec_luti4_h, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
 
-#ifdef _WIN64
+#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
 DEF_HELPER_2(arm_prepare_svc, void, env, i32)
 #endif
