@@ -26,7 +26,7 @@ HostNet uses Windows sockets. LAN discovery for ShareFS and Access remains unver
 
 ## Source
 
-Based on Alban Read's [RISC OS QEMU A72 project](https://github.com/riscosbits/RISCOSQEMUA72/tree/e210a50bca55529c4903b0e51c1ae4ae810f99ce) at `e210a50bca55529c4903b0e51c1ae4ae810f99ce`. This snapshot includes the CPU, display, DMA, host services and Windows Studio changes. The upstream GitHub Actions workflows are omitted. See the [QEMU readme](README.rst), [Pi 4 documentation](riscos-pi4/README.md), [Windows build guide](riscos-pi4/windows-studio/BUILD-Studio.md) and [launcher and bridge sources](riscos-pi4/windows-studio/studio).
+Based on Alban Read's RISC OS QEMU A72 project.
 
 ## Licence
 
