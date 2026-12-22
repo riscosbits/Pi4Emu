@@ -2,11 +2,11 @@
 
 ## Emulator and Windows tools
 
-Pi4Emu builds on QEMU and Alban Read's RISC OS QEMU A72 work. The QEMU emulator as a whole is licensed under the GNU General Public License, version 2 (GPL-2.0-only). QEMU's LICENSE explains the separate terms for individual files and firmware. Preserve the original copyright and licence notices.
+Pi4Emu builds on QEMU and Alban Read's RISC OS QEMU A72 work. The QEMU emulator as a whole is licensed under the GNU General Public License, version 2 (GPL-2.0-only). [QEMU’s original licence notes](QEMU-NOTICES.txt) explain the separate terms for individual files and firmware. Preserve the original copyright and licence notices.
 
 Original Pi4Emu Windows launcher, Control Bridge and packaging code is released under the GNU General Public License, version 2 or any later version (GPL-2.0-or-later). The QEMU tree's default for otherwise unmarked source applies to the guest module sources as well. File-specific notices take precedence. The programs come without warranty to the extent permitted by law.
 
-In the repository, see LICENSE, COPYING and COPYING.LIB. The Windows ZIP includes these in Pi4-Studio. COPYING contains the full GPL version 2 text. COPYING.LIB contains the GNU Lesser General Public License version 2.1.
+The repository includes the full GPL version 2 text in [LICENSE](LICENSE) and [COPYING](COPYING). [COPYING.LIB](COPYING.LIB) contains the GNU Lesser General Public License version 2.1. In the v0.1.2 Windows ZIP, Pi4-Studio/LICENSE contains the original QEMU notes and Pi4-Studio/COPYING and Pi4-Studio/COPYING.LIB contain the full licence texts.
 
 ## RISC OS
 

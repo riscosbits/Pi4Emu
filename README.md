@@ -30,4 +30,4 @@ Based on Alban Read's [RISC OS QEMU A72 project](https://github.com/riscosbits/R
 
 ## Licence
 
-The QEMU emulator as a whole is licensed under [GNU GPL version 2](COPYING). See [LICENSE](LICENSE) for QEMU's licensing rules and [LICENCES.md](LICENCES.md) for the Windows tools, guest modules, ROM, libraries and source downloads. Keep the accompanying notices with the software.
+The QEMU emulator as a whole is licensed under [GNU GPL version 2](LICENSE). See [QEMU’s licensing notes](QEMU-NOTICES.txt) and [LICENCES.md](LICENCES.md) for the Windows tools, guest modules, ROM, libraries and source downloads. Keep the accompanying notices with the software.

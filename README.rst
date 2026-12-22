@@ -52,7 +52,7 @@ It is commonly invoked indirectly via the libvirt library when using
 open source applications such as oVirt, OpenStack and virt-manager.
 
 QEMU as a whole is released under the GNU General Public License,
-version 2. For full licensing details, consult the LICENSE file.
+version 2. For full licensing details, consult LICENSE and QEMU-NOTICES.txt.
 
 
 Documentation
