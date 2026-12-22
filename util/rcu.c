@@ -69,7 +69,45 @@ static inline int rcu_gp_ongoing(unsigned long *ctr)
 /* Written to only by each individual reader. Read by both the reader and the
  * writers.
  */
+#if defined(_WIN64) && defined(__MINGW32__)
+/*
+ * The MinGW emulated TLS lookup goes through pthread_getspecific. Cache
+ * the address, never a copy of the RCU state, in one native TLS slot.
+ * Keep the compiler's original thread lifetime, the coroutine accessor
+ * barriers and a fallback for early calls and exhausted TLS slots.
+ */
+QEMU_DEFINE_STATIC_CO_TLS(struct rcu_reader_data, mingw_reader)
+static DWORD rcu_reader_slot = TLS_OUT_OF_INDEXES;
+
+struct rcu_reader_data *get_ptr_rcu_reader(void)
+{
+    struct rcu_reader_data *reader = NULL;
+
+    if (likely(rcu_reader_slot != TLS_OUT_OF_INDEXES)) {
+        DWORD error = GetLastError();
+
+        reader = TlsGetValue(rcu_reader_slot);
+        SetLastError(error);
+    }
+    if (unlikely(!reader)) {
+        reader = get_ptr_mingw_reader();
+    }
+    asm volatile("" : "+rm" (reader));
+    return reader;
+}
+
+struct rcu_reader_data get_rcu_reader(void)
+{
+    return get_mingw_reader();
+}
+
+void set_rcu_reader(struct rcu_reader_data v)
+{
+    set_mingw_reader(v);
+}
+#else
 QEMU_DEFINE_CO_TLS(struct rcu_reader_data, rcu_reader)
+#endif
 
 /* Protected by rcu_registry_lock.  */
 typedef QLIST_HEAD(, rcu_reader_data) ThreadList;
@@ -395,6 +433,12 @@ void drain_call_rcu(void)
 
 void rcu_register_thread(void)
 {
+#if defined(_WIN64) && defined(__MINGW32__)
+    if (rcu_reader_slot != TLS_OUT_OF_INDEXES) {
+        /* A failed set leaves this thread on the standard accessor. */
+        TlsSetValue(rcu_reader_slot, get_ptr_mingw_reader());
+    }
+#endif
     assert(get_ptr_rcu_reader()->ctr == 0);
     qemu_mutex_lock(&rcu_registry_lock);
     QLIST_INSERT_HEAD(&registry, get_ptr_rcu_reader(), node);
@@ -406,6 +450,11 @@ void rcu_unregister_thread(void)
     qemu_mutex_lock(&rcu_registry_lock);
     QLIST_REMOVE(get_ptr_rcu_reader(), node);
     qemu_mutex_unlock(&rcu_registry_lock);
+#if defined(_WIN64) && defined(__MINGW32__)
+    if (rcu_reader_slot != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(rcu_reader_slot, NULL);
+    }
+#endif
 }
 
 void rcu_add_force_rcu_notifier(Notifier *n)
@@ -488,6 +537,10 @@ static void rcu_init_child(void)
 static void __attribute__((__constructor__)) rcu_init(void)
 {
     smp_mb_global_init();
+#if defined(_WIN64) && defined(__MINGW32__)
+    /* Process lifetime, allocated before starting any RCU threads. */
+    rcu_reader_slot = TlsAlloc();
+#endif
 #ifdef CONFIG_POSIX
     pthread_atfork(rcu_init_lock, rcu_init_unlock, rcu_init_child);
 #endif

@@ -4,7 +4,8 @@ from pathlib import Path
 def payload():
     # r8 buffers at 1 MiB, r9 results at 2 MiB. Save CPSR and regs after
     # each group, with all P/U addressing modes and transfers on page edges.
-    out=[0xe3a08601,0xe3a09602]
+    # Skip the undefined-instruction return at VBAR+4 on normal entry.
+    out=[0xea000000,0xe1b0f00e,0xe3a08601,0xe3a09602]
     for i in range(8):out.append(0xe3a00000|(i<<12)|(9+19*i))
     for mode in range(4):
         for edge in (0,4,16,32,60,128):
@@ -53,6 +54,38 @@ def payload():
         out.extend([0xe59f0000,0xea000000,x,0xe128f000,0xe10f7000,0xe4897004])
         cv_words+=1
     out.append(0xe128f006)
+    # Enable CP10/11. Call one VADD.F32 s8,s8,s0 via BLX three times
+    # with FPSCR values 0, 0x310000, 0 (length two, stride two). Save
+    # FPSCR and s8..s10 for each run. Point VBAR at the test image for
+    # this section only. Cortex-A72 traps the vector VADD, leaving s8
+    # unchanged. The scalar instruction must still work on both sides.
+    out.extend([
+        0xee1c2f10, 0xe3a00702, 0xee0c0f10, 0xf57ff06f,
+        0xee116f50, 0xe386060f, 0xee010f50, 0xf57ff06f,
+        0xeef87a10, 0xe3a00101, 0xeee80a10, 0xeef15a10,
+        0xe28f4060, 0xe3a01000, 0xeb000008, 0xe3a01831,
+        0xeb000006, 0xe3a01000, 0xeb000004, 0xeee15a10,
+        0xeee87a10, 0xee016f50, 0xf57ff06f, 0xea00000f,
+        0xe1a0300e, 0xe3a00000, 0xeee10a10, 0xee040a10,
+        0xee040a90, 0xee050a10, 0xe3a005fe, 0xee000a10,
+        0xeee11a10, 0xe12fff34, 0xeef10a10, 0xe4890004,
+        0xeca94a03, 0xe12fff13, 0xee344a00, 0xe12fff1e,
+        0xee0c2f10, 0xf57ff06f,
+    ])
+    cv_words += 12
+    # Same virtual address in both instruction sets. The first word is
+    # ADD r4,r0,#(0x70 ROR 14) in ARM, but starts with BX LR in Thumb.
+    # Prime an ARM translation before every interworking exit, including
+    # a cross-page BLX immediate. A stale ARM hit changes r4 in Thumb.
+    out.extend([0xe3a08603, 0xe3a00000, 0xe59f1000, 0xea000000, 0xe2804770,
+                0xe59f2000, 0xea000000, 0xe12fff1e, 0xe5881000, 0xe5882004,
+                0xe2883001])
+    for direct in (False, True):
+        out.extend([0xe3a04000, 0xe12fff38, 0xe4894004, 0xe3a04000])
+        diff = 0x300000 - (0x80000 + 4 * len(out) + 8)
+        out.extend([0xfa000000 | (diff >> 2) if direct else 0xe12fff33,
+                    0xe4894004])
+    cv_words += 4
     # Add 0x104 so the functions hash to the same primary jump-cache slot.
     # Exercise alternate hits, then invalidate both a hot and a displaced TB.
     # Translate two little functions on the same RAM page. Interleave
@@ -109,6 +142,10 @@ def run(folder,exe,fixed,count):
             print(exe.parent.name,'bytes',len(data),'sha256',hashlib.sha256(data).hexdigest()[:16],
                   'mixed million trips/s',round((r2[10]-r[10])/dt/1e6,2))
             assert len(data)==count
+            scalar = (0, 0x3f800000, 0, 0)
+            assert struct.unpack('<12I', data[-80:-32]) == (
+                scalar + (0x310000, 0, 0, 0) + scalar)
+            assert struct.unpack('<4I', data[-32:-16]) == (0x1c00000, 0) * 2
             assert struct.unpack('<4I',data[-16:])==(1,1,2,3)
             return data
         finally:

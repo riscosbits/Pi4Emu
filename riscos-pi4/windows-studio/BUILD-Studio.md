@@ -47,7 +47,10 @@ A clean profile directory is required when collecting fresh data. Keep previous 
 
 ### CPU paths to inspect
 
-* Ordinary RISC OS integer loops can run with nonzero FPSCR vector length and stride. Compare both live values with the translated block, including nonzero settings. The generated check reads adjacent 32-bit fields together on the little-endian x86-64 host. BLX immediate can change the instruction set even on a direct jump. Keep the live Thumb, conditional execution and FP checks on both paths. The A32 LDM shortcut permits the base in the destination list only without writeback.
+* The Win64 fast jump is limited to fixed-PC A32, single-threaded execution and 4 KiB target pages. It validates the destination PC, packed flags and cflags, and cs_base including nonzero FP vector settings. The two allowed exits are ordinary branches eligible for chaining and DISAS_JUMP writes to PC. They inherit the source block's execution context except for interworking, so both check the live Thumb flag, including BLX immediate. Writes to FPSCR or FPEXC force a fresh lookup, as do changes of execution mode. Keep any new context-changing exit out of this path. A32 LDM permits the base in the destination list only without writeback.
+* An aligned little-endian word store with an exact TLB_NOTDIRTY match and no slow flags still calls notdirty_write. Page summaries belong to the execution thread. Only a proven miss on translated code can skip the code bitmap check. Retain both atomic display and migration dirty marks. Code writes still take the precise invalidation path.
+* MinGW uses a native Windows TLS slot to cache the address of each registered thread's original RCU reader record. Early access and allocation failure use the original accessor. Keep the coroutine barriers and preserve the Windows last-error value on lookup.
+* The Windows main loop recomputes deadlines before polling. During timer dispatch it avoids waking itself for its own non-icount virtual timers. Notifications from other threads and instruction-counting deadlines remain active. An empty plugin discontinuity list skips the PC callback.
 * The fixed-PC A32 SVC path records the normal exception state and uses an unlinked exit. The execution loop handles the pending exception before another interrupt or lookup. This avoids a host stack unwind on each eligible SWI. The conditional SWI loop in `studio-map.s` checks exception return, saved state and flags.
 
 * The launcher selects `raspi4b-4k`, `raspi4b-4k-4g` or `raspi4b-4k-8g`, `cortex-a72,aarch64=off,x-tcg-fixed-pc=on` and `tcg,thread=single`. The opt-in flag is defined in `target/arm/cpu.c`. Compare with the same 4 KiB machine and the flag omitted to isolate fixed-PC changes. The other optimisations remain enabled in that comparison.
@@ -73,6 +76,10 @@ python "$KIT/studio-sanity.py" "$CONTROL" "$CANDIDATE"
 The moves check uses the Windows graphics adapter offscreen. Use `./gpu-moves.exe warp` to use the software renderer instead. It compares overlapping copies, intervening ARM edits, the CPU shadow and Direct3D readback at 1080p and 4K. The reported time covers simulated scrolling and texture updates only. Guest execution, window composition and display synchronisation are outside the measurement.
 
 Set CONTROL to the previous Windows Pi4-CPU executable and CANDIDATE to the new executable. The ARM payload compares observable register, status, memory and self-modifying code results. It deliberately collides two functions in the same jump-cache slot. Ignore the printed loop rate because the reference and candidate CPU flags differ.
+
+The correctness payload also runs the same address as ARM and Thumb, with immediate and register BLX, and switches FPSCR between scalar and vector settings around a VFP instruction. The vector case exercises undefined instruction return on the A72.
+
+For a speed comparison on Windows, run `python "$KIT/studio-cpu.py" "$CONTROL" "$CANDIDATE"`. Both builds use the launcher's fixed-PC settings, with no ROM, SD or network. It alternates paused guests and reports the median of four samples for each loop. Each trip measures one subroutine call, stack save/restore, or store and load on a page containing translated code. Rates are specific to those instruction streams. Measure desktop performance separately.
 
 From this directory, using native Windows Python and a MinGW64 shell with LLVM on PATH, optional focused checks are available. The high-memory check requires the same free TEMP disk space as the 8 GB guest. The DMA trace contains rectangle coordinates and pitches. The replay builds a synthetic framebuffer with no user pixels.
 
@@ -123,9 +130,31 @@ $csc="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 Check the guest copy and the printed digest. Time stamps change the checksum on a fresh preparation. Install the verified `Lab.qcow2` under `Persistent-kit\Pi4-Studio-lab.qcow2` in a new installation and set the corresponding digest in `studio\Lab.cs` before rebuilding the launcher. Keep these local overlays and their backing files private.
 
-### Windows 0.1.1 release inputs
+### Windows 0.1.2 release
 
-The portable package uses the published 0.1.0 Windows ZIP as its source
+Use the v0.1.2 source tag. Build the engine with the CPU, graphics and training
+steps above. Build both .NET applications with `studio/build.ps1` and run
+`studio-help.ps1 -Portable` with PowerShell 7 to generate the user guides.
+The launcher uses .NET Framework 4.8 and its built-in ZIP support.
+
+To test a rebuild, extract the public v0.1.2 Windows ZIP into a fresh folder.
+Replace Pi4.exe and Pi4Control.exe with the outputs from studio/bin. Replace
+Pi4-Studio/qemu-system-aarch64.exe with the new engine, retaining compatible
+DLLs. Use the published templates, CMOS and ROM without modifying the
+original download. Pi4-portable.txt selects portable mode. On first start
+the launcher can fetch the official archive or read a local copy. CardSetup.cs
+pins the original archive hash and Machine.cs pins the resulting card hash.
+The offline lab needs the same base card. Set it up with Pi4.exe first.
+
+The v0.1.2 download uses the v0.1.1 clean overlays, with SHA-256 digests
+`af0292b08e5cac6d6c4eed41065ef5c7dfaaa5065c5824a8e5a1e2cfc2bad2c8` (normal)
+and `c4e750423336bde4bf28956e2facb34d8256d7c9833bd14631f10afc3af03be9`
+(offline lab). The historical bundle-sd.py and bundle-update.py scripts
+describe older releases. Those binaries have been retired.
+
+### Historical Windows 0.1.1 release inputs
+
+The portable package used the original 0.1.0 Windows ZIP as its source
 for the unmodified files. Run `bundle-update.py` as shown in the repository
 README. The inputs directory contains exactly the following release inputs
 that the script reads.

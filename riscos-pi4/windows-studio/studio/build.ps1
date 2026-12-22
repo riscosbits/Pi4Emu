@@ -30,7 +30,7 @@ try {
     & "$Output\Mark.exe" $icon
     if ($LASTEXITCODE) {throw 'Failed to generate the application icon'}
     $shared=@('Common.cs','Qmp.cs','Machine.cs','BaseCard.cs','Rom.cs','Share.cs','Input.cs','ArmDebug.cs','Execution.cs','Frames.cs','Bridge.cs')
-    & $compiler @options "/out:$Output\Pi4.exe" /target:winexe /main:Pi4.Window "/win32icon:$icon" /win32manifest:Pi4.manifest "/resource:$module,PiControl" @shared Widgets.cs Shortcut.cs Window.cs
+    & $compiler @options "/out:$Output\Pi4.exe" /target:winexe /main:Pi4.Window "/win32icon:$icon" /win32manifest:Pi4.manifest "/resource:$module,PiControl" @shared Widgets.cs Shortcut.cs CardSetup.cs Window.cs
     if ($LASTEXITCODE) {throw 'Failed to compile the launcher'}
     & $compiler @options "/out:$Output\Pi4Control.exe" "/win32icon:$icon" "/resource:$module,PiControl" /main:Pi4.Client @shared Lab.cs Client.cs
     if ($LASTEXITCODE) {throw 'Failed to compile the bridge client'}

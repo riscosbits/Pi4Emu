@@ -41,6 +41,7 @@
 #else
 #include "system-page-protection.h"
 #include "system/runstate.h"
+#include "system/physmem.h"
 #endif
 #include "trace.h"
 
@@ -1296,7 +1297,7 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
                                    unsigned len, uintptr_t ra)
 {
     tb_page_addr_t page = start >> TARGET_PAGE_BITS;
-    PageDesc *p;
+    PageDesc *p = NULL;
 
 #ifdef _WIN64
     /*
@@ -1304,10 +1305,14 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
      * Another thread invalidating a TB can only leave extra bits set.
      * A match or a write spanning lines still needs the exact bitmap
      * under the page lock. Never clear TLB_NOTDIRTY from this shortcut.
+     *
+     * The summary belongs to the execution thread. Checking its Windows
+     * thread ID avoids an emulated TLS lookup. Parked vCPUs can share
+     * the same thread but never execute concurrently in this mode.
      */
     if (TARGET_PAGE_BITS == 12 && tcg_cflags_has(cpu, CF_A32_FAST) &&
-        !tcg_cflags_has(cpu, CF_PARALLEL) && cpu == current_cpu &&
-        cpu->tb_jmp_cache) {
+        !tcg_cflags_has(cpu, CF_PARALLEL) && cpu->thread &&
+        qemu_cpu_is_self(cpu) && cpu->tb_jmp_cache) {
         CPUJumpCache *jc = cpu->tb_jmp_cache;
         unsigned i = page % ARRAY_SIZE(jc->write_page);
 
@@ -1321,9 +1326,18 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
             !(qatomic_read(&p->code_lines) & (UINT64_C(1) << ((start >> 6) & 63)))) {
             return;
         }
-    } else
+    }
 #endif
-    {
+
+    /*
+     * A proven code-line miss needs no dirty-code bitmap read. For all
+     * other pages keep the protection test before the exact byte check.
+     * The caller always records the store for display and migration.
+     */
+    if (physical_memory_get_dirty_flag(start, DIRTY_MEMORY_CODE)) {
+        return;
+    }
+    if (!p) {
         p = page_find(page);
     }
     if (p && !tb_write_misses_code(p, start, len)) {

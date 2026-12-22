@@ -1376,7 +1376,8 @@ static void gen_a32_cached_jump(DisasContext *s)
     tcg_gen_andi_i32(b, b, TB_JMP_ADDR_MASK);
     tcg_gen_or_i32(hash, hash, b);
     tcg_gen_shli_i32(hash, hash, 4);
-    tcg_gen_ext_i32_ptr(extra, hash);
+    tcg_gen_extu_i32_i64(tag, hash);
+    tcg_gen_trunc_i64_ptr(extra, tag);
     tcg_gen_add_ptr(p, p, extra);
     tcg_gen_ld_ptr(dest, p, offsetof(CPUJumpCache, array[0].tb));
     tcg_gen_brcondi_ptr(TCG_COND_EQ, dest, 0, miss);
@@ -1389,42 +1390,25 @@ static void gen_a32_cached_jump(DisasContext *s)
     /* Only the same execution context may take this exit, including
      * the cluster. CF_INVALID can never match. A BX to Thumb or any
      * address-space or FP-mode change uses the regular helper. */
-    tcg_gen_ld_i32(a, dest, offsetof(TranslationBlock, cflags));
-    tcg_gen_brcondi_i32(TCG_COND_NE, a, cf, miss);
-    tcg_gen_ld_i32(a, dest, offsetof(TranslationBlock, flags));
-    tcg_gen_brcondi_i32(TCG_COND_NE, a, from->flags, miss);
+    /* Adjacent flags and cflags form one aligned little-endian key. */
+    QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, flags) % 8);
+    QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, flags) + 4 !=
+                      offsetof(TranslationBlock, cflags));
+    tcg_gen_ld_i64(tag, dest, offsetof(TranslationBlock, flags));
+    tcg_gen_brcondi_i64(TCG_COND_NE, tag,
+                        ((uint64_t)cf << 32) | from->flags, miss);
     tcg_gen_ld_i64(tag, dest, offsetof(TranslationBlock, cs_base));
     tcg_gen_brcondi_i64(TCG_COND_NE, tag, from->cs_base, miss);
-    /* Check the live state on both jump paths. Even a direct BLX
-     * immediate can change instruction sets before gen_goto_tb. */
-    {
-        const uint32_t cached = ~(R_TBFLAG_A32_VECLEN_MASK |
-                                  R_TBFLAG_A32_VECSTRIDE_MASK |
-                                  R_TBFLAG_AM32_THUMB_MASK |
-                                  R_TBFLAG_AM32_CONDEXEC_MASK);
-        uint64_t vector = (uint32_t)s->vec_len | ((uint64_t)s->vec_stride << 32);
 
-        tcg_gen_ld_i32(a, tcg_env, offsetof(CPUARMState, hflags.flags));
-        tcg_gen_brcondi_i32(TCG_COND_NE, a, from->flags, miss);
-        tcg_gen_ld8u_i32(a, tcg_env, offsetof(CPUARMState, thumb));
-        tcg_gen_ld_i32(b, tcg_env, offsetof(CPUARMState, condexec_bits));
-        tcg_gen_or_i32(a, a, b);
-        tcg_gen_brcondi_i32(TCG_COND_NE, a, 0, miss);
-        /* RISC OS keeps non-zero vector settings even in integer code.
-         * The two fields are adjacent 32-bit words on this LE host. */
-        QEMU_BUILD_BUG_ON(offsetof(CPUARMState, vfp.vec_stride) !=
-                          offsetof(CPUARMState, vfp.vec_len) + 4);
-        tcg_gen_ld_i64(tag, tcg_env, offsetof(CPUARMState, vfp.vec_len));
-        tcg_gen_brcondi_i64(TCG_COND_NE, tag, vector, miss);
-        tcg_gen_ld_i32(a, tcg_env, offsetof(CPUARMState, hflags.flags2));
-        tcg_gen_andi_i32(a, a, cached);
-        tcg_gen_ld_i32(b, tcg_env,
-                       offsetof(CPUARMState, vfp.xregs[ARM_VFP_FPEXC]));
-        tcg_gen_shri_i32(b, b, 30 - R_TBFLAG_A32_VFPEN_SHIFT);
-        tcg_gen_andi_i32(b, b, R_TBFLAG_A32_VFPEN_MASK);
-        tcg_gen_or_i32(a, a, b);
-        tcg_gen_brcondi_i32(TCG_COND_NE, a, from->cs_base & cached, miss);
-    }
+    /*
+     * These are the same exits as ordinary A32 chaining (gen_goto_tb)
+     * and PC writes (DISAS_JUMP). Context changes, including writes to
+     * the FP controls and exception returns, terminate the TB separately.
+     * Only interworking can change the execution state on these exits.
+     * Check it even for direct branches: BLX immediate sets Thumb too.
+     */
+    tcg_gen_ld8u_i32(a, tcg_env, offsetof(CPUARMState, thumb));
+    tcg_gen_brcondi_i32(TCG_COND_NE, a, 0, miss);
 
     /* GDB, stepping, tracing and instruction limits always go through
      * the ordinary lookup, even when enabled after translation. */

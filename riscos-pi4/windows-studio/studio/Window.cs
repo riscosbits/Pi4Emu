@@ -90,12 +90,9 @@ internal sealed class Window : PanelForm {
         };
         Shown+=delegate {
             if (startupWarning!=null) Warn(startupWarning);
-            else if (Profile.Portable && !File.Exists(Profile.BasePath(ReadForm()))) {
-                Navigate(3);
-                SetState("Locate the original 2 GB card.img to begin.");
-                LocateBase();
-            }
             else if (quick) StartPi();
+            else if (Profile.Portable && !File.Exists(Profile.BasePath(ReadForm())))
+                SetState("Choose Start Pi 4 to download or locate the SD image.");
         };
         ResumeLayout(true);
     }
@@ -445,6 +442,33 @@ internal sealed class Window : PanelForm {
         if (busy || running) return;
         Settings s=ReadForm();
         Settings saved=ReadForm();
+        if (Profile.Portable && !File.Exists(Profile.BasePath(s))) {
+            DialogResult choice=MessageBox.Show(this,
+                "Download the RISC OS Pi 5.30 SD image from www.riscosopen.org?\n\n"+
+                "Yes   Download 155 MiB and prepare card.img here. Allow 3 GB free.\n"+
+                "No    Locate an existing 2 GB card.img or RISCOSPi.5.30.zip.\n"+
+                "Cancel    Return to settings.", "Prepare the SD card", MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Question);
+            if (choice==DialogResult.Cancel) return;
+            string archive=null;
+            if (choice==DialogResult.No) {
+                using (OpenFileDialog d=new OpenFileDialog { RestoreDirectory=true,
+                    Filter="Pi 4 SD image or RISC OS Pi archive|*.img;*.zip" }) {
+                    if (d.ShowDialog(this)!=DialogResult.OK) return;
+                    archive=d.FileName;
+                }
+            }
+            busy=true;UpdateState();
+            try {
+                string path=await Task.Run(()=>CardSetup.Prepare(archive,SetState));
+                SelectBase(path);
+                s.BaseImage=saved.BaseImage=path;
+            } catch (Exception ex) {
+                SetState("SD setup stopped. Choose Start Pi 4 to retry.");
+                Warn(ex.Message+"\n\nFor offline setup, select No and choose the original RISCOSPi.5.30.zip or matching card.img.");
+                return;
+            } finally {busy=false;UpdateState();}
+        }
         Profile p=Selected;
         double available=Machine.Available();
         if (!s.FileRam && available<s.Memory+0.5 && available>=1.0) {

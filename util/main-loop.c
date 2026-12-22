@@ -157,12 +157,35 @@ void qemu_notify_event(void)
 
 static GArray *gpollfds;
 
+#ifdef _WIN64
+static __thread bool dispatching_timers;
+
+static void main_loop_timer_notify(void *opaque, QEMUClockType type)
+{
+    /*
+     * The next poll recomputes its deadline after running timers. When
+     * a periodic device rearms itself here, there is no wait to wake.
+     * Other threads, instruction counting and non-virtual clocks keep the
+     * normal notification path.
+     */
+    if (dispatching_timers && type == QEMU_CLOCK_VIRTUAL &&
+        !icount_enabled()) {
+        return;
+    }
+    qemu_timer_notify_cb(opaque, type);
+}
+#endif
+
 int qemu_init_main_loop(Error **errp)
 {
     int ret;
     GSource *src;
 
+#ifdef _WIN64
+    qemu_init_clocks(main_loop_timer_notify);
+#else
     qemu_init_clocks(qemu_timer_notify_cb);
+#endif
 
     ret = qemu_signal_init(errp);
     if (ret) {
@@ -602,7 +625,14 @@ void main_loop_wait(int nonblocking)
          */
         icount_start_warp_timer();
     }
+#ifdef _WIN64
+    bool previous = dispatching_timers;
+    dispatching_timers = true;
+#endif
     qemu_clock_run_all_timers();
+#ifdef _WIN64
+    dispatching_timers = previous;
+#endif
 }
 
 /* Functions to operate on the main QEMU AioContext.  */

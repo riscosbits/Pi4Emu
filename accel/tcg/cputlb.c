@@ -1443,9 +1443,7 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
 
     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
 
-    if (!physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
-        tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
-    }
+    tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
 
     /* We remove the notdirty callback only if the code has been flushed. */
     if (physical_memory_tcg_store_dirty(ram_addr, size)) {
@@ -2872,6 +2870,36 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
     bool crosspage;
 
     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
+#if defined(_WIN64) && defined(__x86_64__)
+    /*
+     * RISC OS often keeps data on the same page as code. An aligned
+     * word store then exits generated code with a valid write mapping
+     * solely for dirty tracking. Keep all code invalidation and dirty
+     * handling, but avoid setting up a general two-page lookup here.
+     */
+    if (!(addr & 3) && tcg_cflags_has(cpu, CF_A32_FAST) &&
+        !tcg_cflags_has(cpu, CF_PARALLEL) && TARGET_PAGE_BITS == 12 &&
+        !(get_memop(oi) & MO_BSWAP)) {
+        int mmu_idx = get_mmuidx(oi);
+        CPUTLBEntry *entry = tlb_entry(cpu, mmu_idx, addr);
+
+        if (tlb_read_idx(entry, MMU_DATA_STORE) ==
+            ((addr & TARGET_PAGE_MASK) | TLB_NOTDIRTY)) {
+            uintptr_t idx = tlb_index(cpu, mmu_idx, addr);
+            CPUTLBEntryFull *full = &cpu->neg.tlb.d[mmu_idx].fulltlb[idx];
+            MemOp mop = get_memop(oi);
+
+            if (!full->slow_flags[MMU_DATA_STORE] &&
+                memop_tlb_alignment_bits(mop, false) <= 2) {
+                void *host = (void *)((uintptr_t)addr + entry->addend);
+
+                notdirty_write(cpu, addr, 4, full, ra);
+                store_atom_4(cpu, ra, host, mop, val);
+                return;
+            }
+        }
+    }
+#endif
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
     if (likely(!crosspage)) {
         do_st_4(cpu, &l.page[0], val, l.mmu_idx, l.memop, ra);

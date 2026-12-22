@@ -76,7 +76,10 @@ for i,line in enumerate(src):
         flags=['-O3']
         # Avoid training overhead in the per-branch helper. Do not collect
         # profiles for the graphical front end during headless training.
-        collect=file!='target/arm/tcg/hflags.c' and not file.startswith('ui/dx11')
+        # MinGW __try1 in qemu_close_socket_osfhandle uses fixed labels.
+        # Profile-driven duplication of that block can fail assembly.
+        collect=file not in ('target/arm/tcg/hflags.c', 'util/oslib-win32.c')
+        collect=collect and not file.startswith('ui/dx11')
         if stage=='train' and collect:flags.extend([gen,'-fprofile-update=atomic'])
         if stage in ('release','lto') and collect:
             # Handle objects excluded from the final executable.

@@ -1,10 +1,13 @@
-Pi4Emu 0.1.1 for Windows x64
+Pi4Emu 0.1.2 for Windows x64
 
 Extract the whole ZIP to a new writable folder with at least 3 GB free.
 Keep this Pi4-portable.txt marker beside Pi4.exe. The launcher requires
-.NET Framework 4.8. No separate QEMU or SD download is needed.
+.NET Framework 4.8. QEMU and the RISC OS 5.31 ROM are included.
 
-Open Pi4.exe and choose Start Pi 4. The first launch verifies card.img.
+Open Pi4.exe and choose Start Pi 4. If asked, choose Yes to get the
+original 5.30 SD ZIP (155 MiB) directly from RISC OS Open. For offline
+setup choose No and select RISCOSPi.5.30.zip or a matching card.img.
+The launcher checks the archive and creates a verified 2 GiB card.img.
 Allow time for the first boot. Use 2 GB on hosts with limited free memory.
 Start-Pi4-Studio.cmd starts the guest directly with the saved settings.
 
@@ -25,4 +28,4 @@ HostFS to keep the new modules.
 Control Bridge is optional and starts disabled. Enable it only for trusted
 local software. See Pi4-Studio.html for controls, backups and MCP setup.
 The ROM notices are in Pi4-531 and emulator licences are in Pi4-Studio.
-RISCOSPi-ReadMe.txt accompanies the SD image. Keep the notices together.
+See LICENCES.md for terms and source code. Keep the notices together.

@@ -115,7 +115,14 @@ static void plugin_vcpu_cb__discon(CPUState *cpu,
                                    uint64_t from)
 {
     struct qemu_plugin_cb *cb, *next;
-    uint64_t to = cpu->cc->get_pc(cpu);
+    uint64_t to;
+
+    /* Most guests have no discontinuity callbacks. Avoid a virtual
+     * get_pc and two flag changes on every exception in that case. */
+    if (QLIST_EMPTY_RCU(&plugin.cb_lists[ev])) {
+        return;
+    }
+    to = cpu->cc->get_pc(cpu);
 
     qemu_plugin_set_cb_flags(cpu, QEMU_PLUGIN_CB_RW_REGS_PC);
     if (cpu->cpu_index < plugin.num_vcpus) {

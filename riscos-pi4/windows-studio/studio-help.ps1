@@ -6,11 +6,11 @@ $target="Studio-guide"
 if ($Portable) {
     $target="Portable-guide"
     $guide=$guide.Replace('Shut down RISC OS in any earlier emulator using the same SD first. The existing [CPU launcher](Start-Pi4-CPU.cmd) remains available.',
-        'Extract the full ZIP into a new writable folder first. Keep [Pi4-portable.txt](Pi4-portable.txt) next to the launcher. This package uses a separate clean SD and HostFS folder.')
+        'Extract the full ZIP into a new writable folder first. Keep [Pi4-portable.txt](Pi4-portable.txt) next to the launcher. The ZIP contains a clean writable SD layer and an empty HostFS folder. On first start, choose **Yes** to download the 5.30 SD archive from RISC OS Open, or **No** to select a matching card.img or RISCOSPi.5.30.zip. Allow 3 GB free.')
     $guide=$guide.Replace('RISC OS 5.31 uses the same writable SD and [HostFS-531](HostFS-531) as the existing CPU launcher. The original 5.30 profile uses its separate SD and [HostFS](HostFS).',
         'RISC OS 5.31 uses a writable SD and [HostFS-531](HostFS-531) in the portable folder. Other ROMs can be imported.')
     $guide=$guide.Replace('**Use original** returns to the original Desktop location. The previous launchers still expect the original path.',
-        '**Use default** checks beside Pi4.exe for card.img, then your original Desktop\Pi 4 Emu folder. You can also browse to the matching card.img when asked at first launch. It is the only required image excluded from this ZIP.')
+        '**Use default** checks beside Pi4.exe for card.img, then your original Desktop\Pi 4 Emu folder. You can also browse to the matching card.img when asked at first launch. The launcher verifies the original base before use.')
     if ($guide.Contains('Start-Pi4-CPU.cmd') -or $guide.Contains('[HostFS](HostFS)')) {throw 'Check portable guide links'}
     [IO.File]::WriteAllText((Join-Path $PSScriptRoot "$target.md"),$guide)
 }
@@ -24,7 +24,7 @@ $page=@"
 <html lang="en-GB"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>Pi 4 for Windows · User guide</title>
+<title>Pi 4 for Windows Â· User guide</title>
 <style>
 *{box-sizing:border-box}html{scroll-padding-top:20px}
 body{margin:0;background:#edf3f5;color:#172f44;font:16px/1.57 "Segoe UI",system-ui,sans-serif}
@@ -47,7 +47,7 @@ th{background:#eff4f7}td:first-child{width:23%;font-weight:600}
 @media print{aside{display:none}.layout{display:block}main{padding:0}pre,code{white-space:pre-wrap;color:#152a3d;background:white}h2,h3{break-after:avoid}tr,pre{break-inside:avoid}}
 </style></head><body>
 <div class="layout"><aside><nav aria-label="Guide contents">
-<b>Pi 4</b><small>RISC OS · WINDOWS</small>
+<b>Pi 4</b><small>RISC OS Â· WINDOWS</small>
 $($links -join [Environment]::NewLine)
 </nav></aside>
 <main>$html</main></div></body></html>
