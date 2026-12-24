@@ -15,6 +15,22 @@
 #define TB_JMP_CACHE_BITS 12
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
 
+#if !defined(CONFIG_USER_ONLY) && (defined(_WIN64) || \
+    (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))))
+#define TCG_MIXED_PAGE_WRITES 1
+/* Permanent addresses only. Translations, dirty flags and TLB mappings
+ * are checked afresh at each store. Never cache a host RAM mapping. */
+typedef struct TBWritePage {
+    uint64_t index;
+    struct PageDesc *desc;
+    const uint64_t *lines;
+    const uint64_t *data_bytes;
+    const unsigned long *vga;
+    const unsigned long *migration;
+    const unsigned long *code;
+} TBWritePage;
+#endif
+
 /* Only the owning vCPU accesses these translation-length hints. */
 #define TB_IO_HINT_COUNT 1024
 typedef struct TBIOHint {
@@ -47,12 +63,9 @@ typedef struct CPUJumpCache {
      * the filter, so it can only leave harmless false positives.
      */
     uint64_t pages[1 << (TB_JMP_CACHE_BITS / 2)];
-    /* PageDesc storage is permanent. Cache the descriptor, never the
-     * changeable bitmap or translation state it describes. */
-    struct {
-        uint64_t index;
-        struct PageDesc *desc;
-    } write_page[32];
+#endif
+#ifdef TCG_MIXED_PAGE_WRITES
+    TBWritePage write_page[32];
 #endif
 #ifndef CONFIG_USER_ONLY
     TBIOHint io_hint[TB_IO_HINT_COUNT];

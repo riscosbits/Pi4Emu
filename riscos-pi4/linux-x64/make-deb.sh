@@ -3,7 +3,7 @@
 # Build only. No sudo, package installation or post-install hooks.
 set -eu
 dir=$(cd "$(dirname "$0")" && pwd)
-out=$(realpath -m "${1:-pi4emu-linux-preview_0.1.3_amd64.deb}")
+out=$(realpath -m "${1:-pi4emu-linux-preview_0.1.4_amd64.deb}")
 test ! -e "$out" || { echo "Choose a new output path" >&2; exit 1; }
 test "$(dpkg --print-architecture)" = amd64 || { echo 'Use an amd64 host' >&2;exit 1; }
 cd "$dir"
@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
     meta.mkdir(mode=0o755)
     size=sum((f.stat().st_size+1023)//1024 for f in root.rglob('*') if f.is_file() and not f.is_symlink())
     (meta/'control').write_text(f"""Package: pi4emu-linux-preview
-Version: 0.1.3
+Version: 0.1.4
 Architecture: amd64
 Maintainer: Pi4Emu <build@localhost.invalid>
 Section: misc

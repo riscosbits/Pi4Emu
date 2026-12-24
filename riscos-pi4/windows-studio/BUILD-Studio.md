@@ -130,6 +130,23 @@ $csc="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 Check the guest copy and the printed digest. Time stamps change the checksum on a fresh preparation. Install the verified `Lab.qcow2` under `Persistent-kit\Pi4-Studio-lab.qcow2` in a new installation and set the corresponding digest in `studio\Lab.cs` before rebuilding the launcher. Keep these local overlays and their backing files private.
 
+### Windows 0.1.4 release
+
+The Windows x64 update replaces only the engine. The launcher, bridge,
+runtime DLLs and factory overlay are unchanged from v0.1.3. To reconstruct
+the measured engine source, start at v0.1.3 and apply `Fullscreen.patch`
+then `CPU04-Windows.patch` from the Windows update ZIP. Use the profile
+build instructions in this guide. The v0.1.4 tag also includes the ARM64-specific
+changes. See [the performance report](../Performance.md).
+
+For Windows ARM64 use `Pi4Emu-v0.1.4-Windows-ARM64-Sources.zip` from
+the release. It includes the pinned source base, patches, runtime sources
+and the native ARM64 build instructions. The v0.1.4 checkout already
+contains the ARM64 engine changes. For an ARM64 launcher built from this
+checkout, use a separate tree and apply the launcher changes with
+`git apply riscos-pi4/windows-studio/Windows-ARM64-launcher.patch` before
+running the Studio build. Keep the standard launcher for x64.
+
 ### Windows 0.1.3 release
 
 The source tag v0.1.3 combines the ports. The Windows release was built

@@ -2827,6 +2827,9 @@ static void do_st_8(CPUState *cpu, MMULookupPageData *p, uint64_t val,
     }
 }
 
+#ifdef TCG_MIXED_PAGE_WRITES
+__attribute__((noinline))
+#endif
 static void do_st1_mmu(CPUState *cpu, vaddr addr, uint8_t val,
                        MemOpIdx oi, uintptr_t ra)
 {
@@ -2840,6 +2843,9 @@ static void do_st1_mmu(CPUState *cpu, vaddr addr, uint8_t val,
     do_st_1(cpu, &l.page[0], val, l.mmu_idx, ra);
 }
 
+#ifdef TCG_MIXED_PAGE_WRITES
+__attribute__((noinline))
+#endif
 static void do_st2_mmu(CPUState *cpu, vaddr addr, uint16_t val,
                        MemOpIdx oi, uintptr_t ra)
 {
@@ -2863,6 +2869,9 @@ static void do_st2_mmu(CPUState *cpu, vaddr addr, uint16_t val,
     do_st_1(cpu, &l.page[1], b, l.mmu_idx, ra);
 }
 
+#ifdef TCG_MIXED_PAGE_WRITES
+__attribute__((noinline))
+#endif
 static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
                        MemOpIdx oi, uintptr_t ra)
 {
@@ -2914,6 +2923,9 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
     (void) do_st_leN(cpu, &l.page[1], val, l.mmu_idx, l.memop, ra);
 }
 
+#ifdef TCG_MIXED_PAGE_WRITES
+__attribute__((noinline))
+#endif
 static void do_st8_mmu(CPUState *cpu, vaddr addr, uint64_t val,
                        MemOpIdx oi, uintptr_t ra)
 {
@@ -2992,6 +3004,79 @@ static void do_st16_mmu(CPUState *cpu, vaddr addr, Int128 val,
         do_st_leN(cpu, &l.page[1], b, l.mmu_idx, l.memop, ra);
     }
 }
+
+#ifdef TCG_MIXED_PAGE_WRITES
+/*
+ * Called for ordinary, naturally aligned stores with only TLB_NOTDIRTY.
+ * The single translation producer can use a current negative code hint.
+ * A different host thread may remove TBs but cannot add a translation.
+ * Read live dirty bits as a normal TLB fill would. A clean display or
+ * migration page, or a page no longer protected for code, takes the
+ * normal dirty path. Keep the write trap armed for every later store.
+ */
+static inline bool mixed_page_data(CPUState *cpu, ram_addr_t ram,
+                                   unsigned size)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    ram_addr_t page = ram >> 12;
+    TBWritePage *slot;
+
+    if (!jc) {
+        return false;
+    }
+    slot = &jc->write_page[page % ARRAY_SIZE(jc->write_page)];
+    if (slot->index != page || !slot->desc) {
+        return false;
+    }
+    if (qatomic_read(slot->lines) & (UINT64_C(1) << ((ram >> 6) & 63))) {
+        uint64_t bytes = qatomic_read(&slot->data_bytes[(ram >> 5) & 1]);
+        uint32_t mask = ((1u << size) - 1) << (ram & 31);
+
+        /* A naturally aligned 1, 2, 4 or 8 byte store cannot straddle
+         * a 32-byte group. Every byte must be known to be data. */
+        if ((bytes >> 32) != (ram & 0xfe0) || (bytes & mask) != mask) {
+            return false;
+        }
+    }
+    return (qatomic_read(slot->vga) & qatomic_read(slot->migration) &
+            ~qatomic_read(slot->code) & BIT_MASK(page)) != 0;
+}
+
+/*
+ * Only store helpers entered directly from generated code on the
+ * vCPU thread, may use these per-vCPU hints. Keep the full lookup
+ * and exception state in the out-of-line fallback.
+ */
+static inline void *mixed_store_host(CPUState *cpu, vaddr addr, MemOpIdx oi,
+                                     unsigned lg)
+{
+    unsigned size = 1u << lg;
+    int mmu_idx = get_mmuidx(oi);
+    MemOp mop = get_memop(oi);
+    CPUTLBEntry *entry;
+    CPUTLBEntryFull *full;
+    uintptr_t host;
+
+    if ((addr & (size - 1)) || (mop & MO_BSWAP) || TARGET_PAGE_BITS != 12 ||
+        !tcg_cflags_has(cpu, CF_A32_FAST) || tcg_cflags_has(cpu, CF_PARALLEL) ||
+        memop_tlb_alignment_bits(mop, false) > lg) {
+        return NULL;
+    }
+    entry = tlb_entry(cpu, mmu_idx, addr);
+    if (tlb_read_idx(entry, MMU_DATA_STORE) !=
+        ((addr & TARGET_PAGE_MASK) | TLB_NOTDIRTY)) {
+        return NULL;
+    }
+    host = (uintptr_t)addr + entry->addend;
+    full = &cpu->neg.tlb.d[mmu_idx].fulltlb[tlb_index(cpu, mmu_idx, addr)];
+    if ((host & (size - 1)) || full->slow_flags[MMU_DATA_STORE] ||
+        !mixed_page_data(cpu, addr + full->xlat_offset, size)) {
+        return NULL;
+    }
+    cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
+    return (void *)host;
+}
+#endif
 
 #include "ldst_common.c.inc"
 

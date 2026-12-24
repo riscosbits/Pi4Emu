@@ -1,0 +1,38 @@
+--- a/riscos-pi4/windows-studio/studio/Pi4.manifest
++++ b/riscos-pi4/windows-studio/studio/Pi4.manifest
+@@ -1,11 +1,11 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+-  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="Pi4.Windows" type="win32"/>
++  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="Pi4.Windows" type="win32"/>
+   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+     <security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security>
+   </trustInfo>
+   <dependency><dependentAssembly>
+-    <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="amd64" publicKeyToken="6595b64144ccf1df" language="*"/>
++    <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+   </dependentAssembly></dependency>
+   <application xmlns="urn:schemas-microsoft-com:asm.v3">
+     <windowsSettings>
+--- a/riscos-pi4/windows-studio/studio/build.ps1
++++ b/riscos-pi4/windows-studio/studio/build.ps1
+@@ -5,7 +5,7 @@
+ $Output = [IO.Path]::GetFullPath($Output)
+ [void][IO.Directory]::CreateDirectory($Output)
+ $compiler=Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+-$options=@('/nologo','/optimize+','/platform:x64','/codepage:65001','/warnaserror+','/r:System.Web.Extensions.dll',
++$options=@('/nologo','/optimize+','/platform:anycpu','/codepage:65001','/warnaserror+','/r:System.Web.Extensions.dll',
+     '/r:System.IO.Compression.dll','/r:System.Drawing.dll','/r:System.Windows.Forms.dll')
+ $module=Join-Path $Output 'PiControl.bin'
+ $icon=Join-Path $Output 'Pi4.ico'
+--- a/riscos-pi4/windows-studio/studio/Window.cs
++++ b/riscos-pi4/windows-studio/studio/Window.cs
+@@ -66,7 +66,7 @@
+         poll.Tick+=delegate {RefreshSession();};
+         Activated+=delegate {RefreshSession();};
+         Disposed+=delegate {poll.Dispose();};
+-        LabelAt(rail,"WINDOWS  ·  x64",22,522,150,30,9,true).ForeColor=Color.FromArgb(173,194,205);
++        LabelAt(rail,"WINDOWS  ·  ARM64",22,522,150,30,9,true).ForeColor=Color.FromArgb(173,194,205);
+         Panel footer=Area(this,Pale,182,500,606,78);
+         state=LabelAt(footer,"Ready",28,6,297,66,9.5F,true);
+         save=ActionAt(footer,"Save",332,20,94,delegate { SaveSettings(); });

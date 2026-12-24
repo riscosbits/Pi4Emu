@@ -31,7 +31,12 @@
 #include "exec/translator.h"
 #include "helper.h"
 #include "helper-mve.h"
-#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && defined(__x86_64__) && !defined(CONFIG_USER_ONLY)
+/* The direct cache and RAM paths require a 64-bit little-endian host
+ * with naturally aligned, atomic pointer loads and a TCG goto_ptr.
+ * Keep the normal helpers on other hosts and for user emulation. */
+#if !defined(CONFIG_USER_ONLY) && (defined(_WIN64) || defined(__linux__)) && \
+    (defined(__x86_64__) || defined(__AARCH64EL__))
+#define ARM_A32_INLINE_TCG 1
 #include "accel/tcg/tb-hash.h"
 #include "accel/tcg/internal-common.h"
 #endif
@@ -1333,7 +1338,7 @@ void write_neon_element64(TCGv_i64 src, int reg, int ele, MemOp memop)
  */
 static void gen_a32_cached_jump(DisasContext *s)
 {
-#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && defined(__x86_64__) && !defined(CONFIG_USER_ONLY)
+#ifdef ARM_A32_INLINE_TCG
     const TranslationBlock *from = s->base.tb;
     uint32_t cf = tb_cflags(from);
     TCGLabel *miss;
@@ -1362,14 +1367,14 @@ static void gen_a32_cached_jump(DisasContext *s)
 #define CPU_OFF(f) ((int)offsetof(CPUState, f) - (int)sizeof(CPUState))
     /*
      * tb_jmp_cache_hash_bits(pc, 12). A constant PC folds to a single
-     * displacement. An aligned pointer read is atomic on this host;
+     * displacement. An aligned pointer read is atomic on these hosts;
      * this path is only generated for single-threaded system TCG.
      */
     QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 16);
     tcg_gen_ld_ptr(p, tcg_env, CPU_OFF(tb_jmp_cache));
     tcg_gen_shri_i32(a, cpu_R[15], 6);
     tcg_gen_xor_i32(b, cpu_R[15], a);
-    /* Keep the two output fields independent on x86. A general bitfield
+    /* Keep the two output fields independent. A general bitfield
      * deposit here used a double shift followed by a rotate. */
     tcg_gen_shri_i32(a, b, 6);
     tcg_gen_andi_i32(hash, a, TB_JMP_PAGE_MASK);
@@ -5360,7 +5365,7 @@ static void op_addr_block_post(DisasContext *s, arg_ldst_block *a,
 static TCGLabel *gen_a32_ram_block(DisasContext *s, arg_ldst_block *a,
                                    int n, bool load)
 {
-#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))) && defined(__x86_64__) && !defined(CONFIG_USER_ONLY)
+#ifdef ARM_A32_INLINE_TCG
     TCGLabel *slow, *done;
     TCGv_i32 addr, limit;
     TCGv_i64 va, slot, tag, page, mask;

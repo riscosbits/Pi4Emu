@@ -53,23 +53,14 @@ extern "C" {
 #endif
 
 #if defined(__aarch64__)
-/*
- * On windows-arm64, setjmp is available in only one variant, and longjmp always
- * does stack unwinding. This crash with generated code.
- * Thus, we use another implementation of setjmp (not windows one), coming from
- * mingw, which never performs stack unwinding.
- */
+/* ARM64 MinGW no longer exports __mingw_setjmp. Save the CPU
+ * context without a Windows unwind frame and use the matching
+ * non-unwinding jump when returning from translated code. */
 #undef setjmp
 #undef longjmp
-/*
- * These functions are not declared in setjmp.h because __aarch64__ defines
- * setjmp to _setjmpex instead. However, they are still defined in libmingwex.a,
- * which gets linked automatically.
- */
-int __mingw_setjmp(jmp_buf);
 void __attribute__((noreturn)) __mingw_longjmp(jmp_buf, int);
-#define setjmp(env) __mingw_setjmp(env)
-#define longjmp(env, val) __mingw_longjmp(env, val)
+#define setjmp(env) _setjmpex((env), NULL)
+#define longjmp(env, val) __mingw_longjmp((env), (val))
 #elif defined(_WIN64)
 /*
  * On windows-x64, setjmp is implemented by _setjmp which needs a second parameter.

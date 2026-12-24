@@ -83,6 +83,13 @@ void helper_stb_mmu(CPUArchState *env, uint64_t addr, uint32_t val,
                     MemOpIdx oi, uintptr_t ra)
 {
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_8);
+#ifdef TCG_MIXED_PAGE_WRITES
+    void *host = mixed_store_host(env_cpu(env), addr, oi, 0);
+    if (host) {
+        *(uint8_t *)host = val;
+        return;
+    }
+#endif
     do_st1_mmu(env_cpu(env), addr, val, oi, ra);
 }
 
@@ -90,6 +97,13 @@ void helper_stw_mmu(CPUArchState *env, uint64_t addr, uint32_t val,
                     MemOpIdx oi, uintptr_t retaddr)
 {
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_16);
+#ifdef TCG_MIXED_PAGE_WRITES
+    void *host = mixed_store_host(env_cpu(env), addr, oi, 1);
+    if (host) {
+        store_atomic2(host, val);
+        return;
+    }
+#endif
     do_st2_mmu(env_cpu(env), addr, val, oi, retaddr);
 }
 
@@ -97,6 +111,13 @@ void helper_stl_mmu(CPUArchState *env, uint64_t addr, uint32_t val,
                     MemOpIdx oi, uintptr_t retaddr)
 {
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_32);
+#ifdef TCG_MIXED_PAGE_WRITES
+    void *host = mixed_store_host(env_cpu(env), addr, oi, 2);
+    if (host) {
+        store_atomic4(host, val);
+        return;
+    }
+#endif
     do_st4_mmu(env_cpu(env), addr, val, oi, retaddr);
 }
 
@@ -104,6 +125,13 @@ void helper_stq_mmu(CPUArchState *env, uint64_t addr, uint64_t val,
                     MemOpIdx oi, uintptr_t retaddr)
 {
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_64);
+#ifdef TCG_MIXED_PAGE_WRITES
+    void *host = mixed_store_host(env_cpu(env), addr, oi, 3);
+    if (host) {
+        store_atomic8(host, val);
+        return;
+    }
+#endif
     do_st8_mmu(env_cpu(env), addr, val, oi, retaddr);
 }
 

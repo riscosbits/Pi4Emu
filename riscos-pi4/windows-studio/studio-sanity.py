@@ -99,6 +99,26 @@ def payload():
                 0xe12fff38,0xe12fff33,0xe12fff38,0xe12fff33,
                 0xe2811001,0xe5831000,0xe12fff33,0xe4895004,
                 0xe2811001,0xe5c81000,0xe12fff38,0xe4895004])
+    # Store a function into a data slot beside live code. Repeat the
+    # word, call it, then change the word and call again. A cached data
+    # miss must not survive translation of that slot into executable code.
+    # r1 is MOV r5,#3, r2 is BX lr, r8 points at the original function.
+    out.extend([0xe2883010,0xe5832004,0xe5831000,0xe5831000,
+                0xe12fff33,0xe4895004,0xe2811001,0xe5831000,
+                0xe12fff33,0xe4895004])
+    # Change adjacent data with narrow stores. Then patch the live MOV
+    # in the same 32-byte group with a byte and a halfword respectively.
+    out.extend([0xe3a00000,0xe5880008,0xe5c81008,0xe1c810ba,
+                0xe5987008,0xe4897004,
+                0xe2811001,0xe5c81010,0xe12fff33,0xe4895004,
+                0xe2811001,0xe1c811b0,0xe12fff33,0xe4895004])
+    # Populate both halves of one code line. Translate the upper data
+    # slot as a function and patch it while the lower data stays hot.
+    out.extend([0xe2883020,0xe2811001,0xe5832004,0xe5831000,
+                0xe5880008,0xe5831000,0xe12fff33,0xe4895004,
+                0xe5880008,0xe5830008,0xe2811001,0xe5c31000,
+                0xe12fff33,0xe4895004])
+    cv_words += 7
     # Tight mixed loop. r10 counts trips. Exercise the hit path and a
     # return through LR in the same block as an 8-register stack read.
     out.extend([0xe3a0a000,0xe28aa001,0xe31a0001,0x12844001,0x02855002,
@@ -143,10 +163,11 @@ def run(folder,exe,fixed,count):
                   'mixed million trips/s',round((r2[10]-r[10])/dt/1e6,2))
             assert len(data)==count
             scalar = (0, 0x3f800000, 0, 0)
-            assert struct.unpack('<12I', data[-80:-32]) == (
+            assert struct.unpack('<12I', data[-108:-60]) == (
                 scalar + (0x310000, 0, 0, 0) + scalar)
-            assert struct.unpack('<4I', data[-32:-16]) == (0x1c00000, 0) * 2
-            assert struct.unpack('<4I',data[-16:])==(1,1,2,3)
+            assert struct.unpack('<4I', data[-60:-44]) == (0x1c00000, 0) * 2
+            assert struct.unpack('<11I', data[-44:]) == (
+                1, 1, 2, 3, 3, 4, 0x50040004, 5, 6, 7, 8)
             return data
         finally:
             if p.poll() is None:

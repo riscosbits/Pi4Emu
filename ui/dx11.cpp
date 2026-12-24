@@ -156,6 +156,7 @@ static const wchar_t DX11_TITLE[] = L"RISC OS 5 — Raspberry Pi 4 (QEMU)";
 /* System-menu id for the snapshot entry (SC_* ids live at 0xF000+). */
 #define DX11_SC_LOADSNAP 0x0100
 #define DX11_SC_NATIVE   0x0130
+#define DX11_SC_FULLSCREEN 0x0140
 
 /* ... and for the HostNet switch, and the note under it. */
 #define DX11_SC_HOSTNET      0x0110
@@ -225,14 +226,15 @@ struct GuestView {
     }
 };
 
+static bool fullscreen;
 static GuestView guest_view(RECT client, int gw, int gh)
 {
     int cw = client.right - client.left, ch = client.bottom - client.top;
     if (cw <= 0 || ch <= 0 || gw <= 0 || gh <= 0) {
         return {};
     }
-    /* Never magnify a guest pixel. Downscale only to avoid cropping. */
-    if (cw >= gw && ch >= gh) {
+    /* Windowed mode caps scaling at 1:1. Full screen fits the monitor. */
+    if (!fullscreen && cw >= gw && ch >= gh) {
         return { (cw - gw) / 2, (ch - gh) / 2, gw, gh };
     }
     int w = cw, h = ch;
@@ -436,34 +438,160 @@ static void dx11_mouse_move(HWND h, int x, int y)
 }
 
 /* ------------------------------------------------------------------ */
-/* Fullscreen: Alt+Enter swaps the frame for a borderless window on the
- * monitor the window is on; the same chord swaps it back.               */
+/* An owned popup stays above both swap chain models and does not
+ * become part of the guest image or move the guest pointer. */
+static HWND exit_button;
+static ULONGLONG exit_deadline;
+static ULONGLONG fullscreen_key_time;
 
+static LRESULT CALLBACK exit_proc(HWND h, UINT msg, WPARAM w, LPARAM l)
+{
+    switch (msg) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_LBUTTONDOWN:
+        SetCapture(h);
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture() == h) {
+            RECT r;
+            POINT pt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+            ReleaseCapture();
+            GetClientRect(h, &r);
+            if (fullscreen && PtInRect(&r, pt)) {
+                PostMessageW(dx11.hwnd, WM_SYSCOMMAND, DX11_SC_FULLSCREEN, 0);
+            }
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT r;
+        GetClientRect(h, &r);
+        SetDCBrushColor(dc, RGB(32, 43, 56));
+        FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        HGDIOBJ old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+        DrawTextW(dc, L"Exit full screen", -1, &r,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_TIMER: {
+        RECT r;
+        POINT pt;
+        if (GetTickCount64() >= exit_deadline && GetCapture() != h &&
+            GetWindowRect(h, &r) && (!GetCursorPos(&pt) || !PtInRect(&r, pt))) {
+            KillTimer(h, 1);
+            ShowWindow(h, SW_HIDE);
+        }
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+static void fullscreen_button(bool show)
+{
+    if (!show) {
+        if (exit_button) {
+            KillTimer(exit_button, 1);
+            ShowWindow(exit_button, SW_HIDE);
+        }
+        return;
+    }
+    if (!exit_button) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = exit_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"Pi4Emu.ExitFullscreen";
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649));
+        RegisterClassW(&wc);
+        exit_button = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            wc.lpszClassName, L"Exit full screen", WS_POPUP, 0, 0, 0, 0,
+            dx11.hwnd, nullptr, wc.hInstance, nullptr);
+        if (!exit_button) {
+            dx11_log("exit control creation failed %lu", GetLastError());
+            return;
+        }
+    }
+    RECT r;
+    GetWindowRect(dx11.hwnd, &r);
+    exit_deadline = GetTickCount64() + 2200;
+    SetWindowPos(exit_button, HWND_TOP, (r.left+r.right)/2 - 88,
+                 r.top, 176, 38, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetTimer(exit_button, 1, 200, nullptr);
+}
+
+/* Use a borderless window. Leave the monitor mode and guest mode
+ * alone and restore the previous normal or maximised placement. */
 static void dx11_toggle_fullscreen(void)
 {
     static WINDOWPLACEMENT wp = { sizeof(wp) };
-    DWORD style = GetWindowLongW(dx11.hwnd, GWL_STYLE);
+    static LONG normal_style;
+    HWND h = dx11.hwnd;
+    const UINT update = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
 
-    if (style & WS_OVERLAPPEDWINDOW) {
+    if (!fullscreen) {
         MONITORINFO mi = { sizeof(mi) };
-        if (GetWindowPlacement(dx11.hwnd, &wp)
-            && GetMonitorInfoW(MonitorFromWindow(dx11.hwnd,
-                                                 MONITOR_DEFAULTTONEAREST), &mi)) {
-            SetWindowLongW(dx11.hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
-            SetWindowPos(dx11.hwnd, HWND_TOP,
-                         mi.rcMonitor.left, mi.rcMonitor.top,
-                         mi.rcMonitor.right - mi.rcMonitor.left,
-                         mi.rcMonitor.bottom - mi.rcMonitor.top,
-                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-            dx11_log("fullscreen on");
+        if (!GetWindowPlacement(h, &wp) ||
+            !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) {
+            dx11_log("fullscreen monitor query failed");
+            return;
         }
-    } else {
-        SetWindowLongW(dx11.hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
-        SetWindowPlacement(dx11.hwnd, &wp);
-        SetWindowPos(dx11.hwnd, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
-                     | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-        dx11_log("fullscreen off");
+        normal_style = GetWindowLongW(h, GWL_STYLE) & ~WS_MAXIMIZE;
+        if (IsZoomed(h)) {
+            ShowWindow(h, SW_RESTORE);
+        }
+        dx11_set_grab(false);
+        fullscreen = true;
+        SetWindowLongW(h, GWL_STYLE, (normal_style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+        RECT r = mi.rcMonitor;
+        if (SetWindowPos(h, HWND_TOP, r.left, r.top,
+                         r.right - r.left, r.bottom - r.top, update)) {
+            fullscreen_button(true);
+            dx11_log("fullscreen on");
+            return;
+        }
+        dx11_log("fullscreen positioning failed, restoring window");
+    }
+    fullscreen_button(false);
+    fullscreen = false;
+    SetWindowLongW(h, GWL_STYLE, normal_style);
+    SetWindowPlacement(h, &wp);
+    SetWindowPos(h, nullptr, 0, 0, 0, 0, update | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    dx11_log("fullscreen off");
+}
+
+/* If a window manager or display driver consumes the key message,
+ * detect a held chord only while our display is in the foreground.
+ * Never repeat the toggle for a chord already handled by the window. */
+static void fullscreen_keys(void)
+{
+    static ULONGLONG held;
+    static bool fired;
+    if (GetForegroundWindow() != dx11.hwnd ||
+        !(GetAsyncKeyState(VK_LMENU) & 0x8000) ||
+        !((GetAsyncKeyState(VK_RETURN) & 0x8000) ||
+          ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+           (GetAsyncKeyState('F') & 0x8000)))) {
+        held = 0;
+        fired = false;
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (!held) {
+        held = now;
+        fired = now - fullscreen_key_time < 350;
+    }
+    if (!fired && now - held >= 150) {
+        fired = true;
+        if (fullscreen_key_time < held) {
+            fullscreen_key_time = now;
+            dx11_toggle_fullscreen();
+        }
     }
 }
 
@@ -543,6 +671,7 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
     case WM_KILLFOCUS:
         menu_key_down = false;
         dx11_sync_menu();
+        fullscreen_button(false);
         wheel_delta = 0;
         /* A chord may finish in a different window. Send releases in
          * queue order so modifiers cannot stick after switching away. */
@@ -563,10 +692,16 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
             dx11_sync_menu();
             return 0;
         }
-        /* Alt+Enter is the fullscreen toggle, and never reaches the guest */
-        if (msg == WM_SYSKEYDOWN && w == VK_RETURN
-            && (GetKeyState(VK_MENU) & 0x8000)) {
+        /* Ctrl+Alt generates WM_KEYDOWN. For Alt+Enter prefer the
+         * event's Alt context over the queue state during a fast tap. */
+        if ((w == VK_RETURN && ((l & (1u << 29)) || guest_keys[0x38] ||
+                                (GetKeyState(VK_MENU) & 0x8000))) ||
+            (w == 'F' && (guest_keys[0x38] || (GetKeyState(VK_LMENU) & 0x8000)) &&
+             (guest_keys[0x1d] || guest_keys[0x11d] ||
+              (GetKeyState(VK_CONTROL) & 0x8000)))) {
+            fullscreen_key_time = GetTickCount64();
             dx11_toggle_fullscreen();
+            repaint = true;
             return 0;
         }
         /* Ctrl+Alt+G is the release, and never reaches the guest */
@@ -602,6 +737,15 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
         }
         return 0;
     case WM_MOUSEMOVE:
+        if (fullscreen && !mouse.buttons && !kbd.on &&
+            GET_Y_LPARAM(l) >= 0 && GET_Y_LPARAM(l) < 6) {
+            RECT rc;
+            GetClientRect(h, &rc);
+            int x = GET_X_LPARAM(l);
+            if (x >= rc.right / 2 - 88 && x < rc.right / 2 + 88) {
+                fullscreen_button(true);
+            }
+        }
         dx11_mouse_move(h, GET_X_LPARAM(l), GET_Y_LPARAM(l));
         return 0;
     case WM_LBUTTONDOWN:
@@ -692,6 +836,11 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
         }
         return DefWindowProcW(h, msg, w, l);
     case WM_SYSCOMMAND:
+        if ((w & 0xfff0) == DX11_SC_FULLSCREEN) {
+            dx11_toggle_fullscreen();
+            repaint = true;
+            return 0;
+        }
         if ((w & 0xfff0) == DX11_SC_NATIVE) {
             if (IsZoomed(h)) ShowWindow(h, SW_RESTORE);
             manual_size = false;
@@ -746,6 +895,7 @@ static bool dx11_create_window(void)
     HMENU sm = GetSystemMenu(dx11.hwnd, FALSE);
     if (sm) {
         AppendMenuW(sm, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sm, MF_STRING, DX11_SC_FULLSCREEN, L"Full screen\tCtrl+Alt+F");
         AppendMenuW(sm, MF_STRING, DX11_SC_NATIVE, L"Native size (1:1)");
         AppendMenuW(sm, MF_STRING, DX11_SC_LOADSNAP, L"Load snapshot\tDesktop");
     }
@@ -864,6 +1014,16 @@ static bool dx11_create_device(void)
         if (FAILED(hr)) {
             return false;
         }
+    }
+    /* DXGI must not intercept Alt+Enter before the window procedure.
+     * Apply to the active factory, including the fallback swap chain. */
+    IDXGIFactory *owner = nullptr;
+    if (SUCCEEDED(dx11.swap->GetParent(IID_PPV_ARGS(&owner)))) {
+        HRESULT assoc = owner->MakeWindowAssociation(dx11.hwnd, DXGI_MWA_NO_ALT_ENTER);
+        if (FAILED(assoc)) {
+            dx11_log("Alt+Enter association failed hr=%08lx", (unsigned long)assoc);
+        }
+        owner->Release();
     }
     return true;
 }
@@ -3607,6 +3767,7 @@ extern "C" int dx11_backend_main(void)
         if (dx11.lost) {
             break;
         }
+        fullscreen_keys();
         /* Minimized: DWM flips nothing, so present nothing. */
         if (IsIconic(dx11.hwnd)) {
             Sleep(50);

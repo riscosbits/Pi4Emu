@@ -11,7 +11,7 @@ OFFLINE=1 JOBS=2 bash riscos-pi4/linux-x64/build-linux.sh
 
 The resulting engine is `build-pi4-linux/pi4emu-linux`. Place a copy beside the launcher named `qemu-system-aarch64`. That executable name describes the emulated architecture. The host is Linux x86-64. The launcher's `--help` and the control script require Python 3.11 or later. The optional GTK window also requires `python3-gi` and `gir1.2-gtk-3.0`.
 
-For a Git checkout with the changes already applied, omit `OFFLINE=1` on first build to allow QEMU to fetch missing subprojects. For the original 0.1.2 checkout, first apply `linux-x64.patch` from the binary kit and copy the Linux scripts to `riscos-pi4/linux-x64/`. The patch contains the engine edits. The complete source archive already has both.
+For a Git checkout with the changes already applied, omit `OFFLINE=1` on first build to allow QEMU to fetch missing subprojects.
 
 ## Profile-guided build
 

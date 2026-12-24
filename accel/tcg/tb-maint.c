@@ -42,6 +42,7 @@
 #include "system-page-protection.h"
 #include "system/runstate.h"
 #include "system/physmem.h"
+#include "system/ramlist.h"
 #endif
 #include "trace.h"
 
@@ -195,10 +196,15 @@ struct PageDesc {
     uintptr_t first_tb;
     /* One bit per byte. Allocated only on writes to translated pages. */
     unsigned long *code_map;
-#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
+#ifdef TCG_MIXED_PAGE_WRITES
     /* Conservative 64-byte coverage on 4 KiB pages. This is reset
      * only when adding the first translation to an empty page. */
     uint64_t code_lines;
+    /* Keep one data hint for each half of a 64-byte line. A switch
+     * between adjacent words must not evict the other half. Low bits
+     * mark individual data bytes, high bits identify the 32-byte group.
+     * Both hints are cleared whenever new code is translated. */
+    uint64_t data_bytes[2];
 #endif
 };
 
@@ -714,7 +720,7 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
 
     tb->page_next[n] = p->first_tb;
     page_already_protected = p->first_tb != 0;
-#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
+#ifdef TCG_MIXED_PAGE_WRITES
     if (TARGET_PAGE_BITS == 12) {
         unsigned first = tb_page_addr0(tb) & 4095;
         uint64_t lines = UINT64_MAX;
@@ -727,6 +733,9 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
         if (page_already_protected) {
             lines |= qatomic_read(&p->code_lines);
         }
+        /* Invalidate even when the new TB uses an existing line. */
+        qatomic_set(&p->data_bytes[0], 0);
+        qatomic_set(&p->data_bytes[1], 0);
         qatomic_set(&p->code_lines, lines);
     }
 #endif
@@ -1284,9 +1293,52 @@ static bool tb_write_misses_code(PageDesc *p, ram_addr_t start, unsigned len)
             miss = find_next_bit(p->code_map, off + len, off) >= off + len;
         }
     }
+#ifdef TCG_MIXED_PAGE_WRITES
+    if (miss && TARGET_PAGE_BITS == 12) {
+        /* The page lock protects the exact bitmap. Extract one aligned
+         * group from either a 32-bit or 64-bit host unsigned long. A
+         * removal cannot invalidate a proof that a byte was data. */
+        unsigned base = off & ~31u;
+        unsigned long word = p->code_map[BIT_WORD(base)];
+        uint32_t code = word >> (base % BITS_PER_LONG);
+
+        qatomic_set(&p->data_bytes[(base >> 5) & 1],
+                    ((uint64_t)base << 32) | (uint32_t)~code);
+    }
+#endif
     page_unlock(p);
     return miss;
 }
+
+#ifdef TCG_MIXED_PAGE_WRITES
+/*
+ * Only the vCPU thread uses its write hints. The dirty-memory pointer
+ * array can be replaced under RCU but individual blocks never move or
+ * shrink (system/ramlist.h). Cache pointers into those blocks, never
+ * the array itself. PageDesc has the same lifetime as the page table.
+ */
+static void tb_note_write_page(TBWritePage *slot, PageDesc *p, ram_addr_t page)
+{
+    unsigned long idx = page / DIRTY_MEMORY_BLOCK_SIZE;
+    unsigned long pos = BIT_WORD(page % DIRTY_MEMORY_BLOCK_SIZE);
+    DirtyMemoryBlocks *b;
+
+    slot->desc = p;
+    slot->index = page;
+    if (!p) {
+        return;
+    }
+    slot->lines = &p->code_lines;
+    slot->data_bytes = p->data_bytes;
+    RCU_READ_LOCK_GUARD();
+    b = qatomic_rcu_read(&ram_list.dirty_memory[DIRTY_MEMORY_VGA]);
+    slot->vga = &b->blocks[idx][pos];
+    b = qatomic_rcu_read(&ram_list.dirty_memory[DIRTY_MEMORY_MIGRATION]);
+    slot->migration = &b->blocks[idx][pos];
+    b = qatomic_rcu_read(&ram_list.dirty_memory[DIRTY_MEMORY_CODE]);
+    slot->code = &b->blocks[idx][pos];
+}
+#endif
 
 /*
  * len must be <= 8 and start must be a multiple of len.
@@ -1299,12 +1351,12 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
     tb_page_addr_t page = start >> TARGET_PAGE_BITS;
     PageDesc *p = NULL;
 
-#if (defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
+#ifdef TCG_MIXED_PAGE_WRITES
     /*
      * Single-threaded TCG is the only producer of translations here.
      * Another thread invalidating a TB can only leave extra bits set.
-     * A match or a write spanning lines still needs the exact bitmap
-     * under the page lock. Never clear TLB_NOTDIRTY from this shortcut.
+     * A possible hit here needs the exact bitmap under the page
+     * lock. Never clear TLB_NOTDIRTY from this shortcut.
      *
      * The summary belongs to the execution thread. Checking its Windows
      * thread ID avoids an emulated TLS lookup. Parked vCPUs can share
@@ -1319,8 +1371,7 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
         p = jc->write_page[i].desc;
         if (!p || jc->write_page[i].index != page) {
             p = page_find(page);
-            jc->write_page[i].index = page;
-            jc->write_page[i].desc = p;
+            tb_note_write_page(&jc->write_page[i], p, page);
         }
         if (p && len && len <= 64 - (start & 63) &&
             !(qatomic_read(&p->code_lines) & (UINT64_C(1) << ((start >> 6) & 63)))) {

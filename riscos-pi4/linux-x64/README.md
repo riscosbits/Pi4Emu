@@ -1,6 +1,6 @@
 # Pi4Emu for Linux x86-64
 
-Pi4Emu 0.1.3 runs RISC OS 5.31 on the emulated Raspberry Pi 4. Linux has its own GTK settings window, SDL display and local control socket.
+Pi4Emu 0.1.4 runs RISC OS 5.31 on the emulated Raspberry Pi 4. Linux has its own GTK settings window, SDL display and local control socket.
 
 ## Installation
 
@@ -8,9 +8,9 @@ Use one package. Run the appropriate command from the folder containing the down
 
 | Platform | Installation |
 | --- | --- |
-| Ubuntu 24.04 x86-64 | `sudo apt install ./Pi4Emu-v0.1.3-Linux-x64.deb` |
-| Fedora x86-64, experimental | `sudo dnf install ./Pi4Emu-v0.1.3-Linux-x64.rpm` |
-| Manual installation | Extract `Pi4Emu-v0.1.3-Linux-x64.tar.gz` on Linux and start `./Pi4Emu` in the extracted directory. |
+| Ubuntu 24.04 x86-64 | `sudo apt install ./Pi4Emu-v0.1.4-Linux-x64.deb` |
+| Fedora x86-64, experimental | `sudo dnf install ./Pi4Emu-v0.1.4-Linux-x64.rpm` |
+| Manual installation | Extract `Pi4Emu-v0.1.4-Linux-x64.tar.gz` on Linux and start `./Pi4Emu` in the extracted directory. |
 
 Ubuntu 24.04 under WSL2 is the tested runtime. The binary requires glibc 2.38 or later, Python 3.11 or later, GLib, pixman, zlib, libfdt and SDL2. The settings and first-run windows require GTK 3 and Python GObject bindings. Debian 13, Linux Mint 22 and Ubuntu 26.04 are possible DEB targets. They have not been tested here. The Fedora RPM has been checked as a package only. Debian 12 and Ubuntu 22.04 require a separate build. The host needs x86-64. The aarch64 name of the executable identifies the guest.
 

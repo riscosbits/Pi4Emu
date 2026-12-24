@@ -3220,10 +3220,16 @@ if host_os == 'windows'
        * These functions are not available in setjmp header, but may be
        * available at link time, from libmingwex.a.
        */
+      #if !defined(__aarch64__)
       extern int __mingw_setjmp(jmp_buf);
+      #endif
       extern void __attribute__((noreturn)) __mingw_longjmp(jmp_buf, int);
       jmp_buf env;
+      #if defined(__aarch64__)
+      _setjmpex(env, NULL);
+      #else
       __mingw_setjmp(env);
+      #endif
       __mingw_longjmp(env, 0);
     }
   ''', name: 'mingw setjmp and longjmp')
