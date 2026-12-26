@@ -20,18 +20,18 @@ internal sealed class Bridge : IDisposable {
     readonly Share files;
     readonly Settings options;
     readonly string title;
+    readonly bool hostBoot;
     readonly object clientLock=new object(), operation=new object();
     NamedPipeServerStream current;
     volatile bool stopped;
     readonly Action<string> notify;
     public Bridge(Qmp emulator,Profile profile,Settings settings,Action<string> log,bool listen=true) {
         if (!settings.Bridge) throw new InvalidOperationException("Control Bridge is disabled.");
-        q=emulator; options=settings; title=profile.Title;
+        q=emulator; options=settings; title=profile.Title; hostBoot=profile.HostBoot;
         input=new Input(q);
         arm=new ArmDebug(q,settings.Memory);
         execution=new Execution(q,Registers,arm,Door);
         files=new Share(profile.Share);
-        files.PrepareModule();
         notify=log;
         // A private stdio session never opens the interactive desktop's pipe.
         if (!listen) return;
@@ -100,11 +100,12 @@ internal sealed class Bridge : IDisposable {
         lock (operation) {
             if (!Running()) throw new InvalidOperationException("Resume RISC OS before connecting.");
             if (Channel()!="offline") return "PiControl is already loaded.";
-            string path=files.PrepareModule();
+            string guest;
+            string path=files.PrepareModule(out guest);
             using (FileStream guard=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
                 input.Tap("f12");
                 Thread.Sleep(850);
-                input.Type("rmload hostfs:$.picontrol",true);
+                input.Type("rmload "+guest.ToLowerInvariant(),true);
                 for (int i=0;i<45;i++) {
                     Thread.Sleep(100);
                     if (Channel()=="ready") {
@@ -116,22 +117,23 @@ internal sealed class Bridge : IDisposable {
                     }
                 }
             }
-            throw new InvalidOperationException("PiControl did not answer. Return to the desktop and double-click PiControl on HostFS.");
+            throw new InvalidOperationException("PiControl did not answer. Return to the desktop and double-click "+guest+".");
         }
     }
     public string Install() {
         lock (operation) {
-            const string destination="SDFS::0.$.!Boot.Choices.Boot.PreDesk.ZPi4Ctl";
+            string destination=(hostBoot?"<Boot$Dir>":"SDFS::0.$.!Boot")+".Choices.Boot.PreDesk.ZPi4Ctl";
             const string marker="PiControl-already-present";
-            using (FileStream guard=new FileStream(files.PrepareModule(),FileMode.Open,FileAccess.Read,FileShare.Read)) {
+            string guest;
+            using (FileStream guard=new FileStream(files.PrepareModule(out guest),FileMode.Open,FileAccess.Read,FileShare.Read)) {
                 J copy=Run("IfThere "+destination+" Then Echo "+marker+
-                    " Else Copy HostFS:$.PiControl "+destination+" ~C~D~F~Q~P~R~V",20);
+                    " Else Copy "+guest+" "+destination+" ~C~D~F~Q~P~R~V",20);
                 if ((int)copy["return_code"]!=0) throw new IOException((string)copy["output"]);
                 if (((string)copy["output"]).Contains(marker))
                     return "ZPi4Ctl already exists in PreDesk. The existing file was left unchanged.";
                 J verify=Run("Info "+destination,10);
                 if ((int)verify["return_code"]!=0 || !((string)verify["output"]).Contains("ZPi4Ctl"))
-                    throw new IOException("Unable to verify ZPi4Ctl on the SD card.");
+                    throw new IOException("Unable to verify ZPi4Ctl in the boot folder.");
             }
             return "PiControl saved in PreDesk. It will connect automatically when the bridge is enabled.";
         }

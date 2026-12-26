@@ -44,6 +44,8 @@
     .equ    XOS_WriteI,            0x20100
 
     .equ    GraphicsV,             0x2A
+    .equ    GraphicsV_ReadInfo,    18
+    .equ    GVInfo_Overlays,       5
     .equ    GraphicsV_Render,      13
     .equ    GVRender_FillRectangle, 2
     .equ    GraphicsV_Complete,    0
@@ -107,10 +109,16 @@
     .equ    WS_SV_ACCOFF,   100
     .equ    WS_SV_LASTSPR,  104     @ 2 words
     .equ    WS_SV_LASTAREA, 112
-    .equ    WS_SV_VDUVALS,  116     @ 6 mode constants, 6 window vars
+    .equ    WS_SV_VDUVALS,  116     @ 6 mode values + shared flags/window slots
     .equ    WS_SV_MODESTALE,164
     .equ    WS_SV_OFFSCREEN,168     @ output switched to a sprite: nonzero
-    .equ    WS_END,         172
+    .equ    WS_FLAGS,       172
+    .equ    WS_PALETTE,     192     @ 16 wide entries
+    .equ    WS_BITS,        256     @ up to 128 x 128 mask bits
+    .equ    WS_END,         2304
+    .equ    F_MASK,         8
+    .equ    F_TABLE,        16
+    .equ    INDEXED,        64      @ outside the sprite type range
 
     .equ    BENCH_W,      512             @ pixels, one word each
     .equ    BENCH_H,      512
@@ -137,7 +145,7 @@ base:
 title:
     .asciz  "GVFill"
 help:
-    .asciz  "GVFill\t1.04 (20 Dec 2026) fill, sprite plot, 32bpp masks and alpha blending"
+    .asciz  "GVFill\t1.06 (26 Dec 2026) fill, sprite plot, indexed masks and alpha blending"
     .balign 4
 modflags:
     .word   1                       @ 32-bit compatible
@@ -322,6 +330,11 @@ fin_none:
 @ ora/eor block -- and since no driver has ever implemented this
 @ operation, the only way to learn which arrives is to look.
 gv_handler:
+    @ Driver 0 is BCMVideo on the emulated Pi. Match the complete reason
+    @ word so secondary drivers and other ReadInfo items pass untouched.
+    TEQ     r4, #GraphicsV_ReadInfo
+    TEQEQ   r0, #GVInfo_Overlays
+    BEQ     gv_overlay_count
     STMFD   sp!, {r0-r3, r5-r11, lr}    @ not r4: the answer goes there
     LDR     r12, [r12]                  @ workspace, via the private word
     AND     r5, r4, #0xFF
@@ -562,9 +575,9 @@ sv_handler:
     TEQ     r9, #0
     BNE     sv_pass
 
-    @ The case worth taking: the sprite pointed at rather than named,
-    @ unmasked, already the screen's depth, whole words edge to edge,
-    @ plain store, and not really scaling.  A pixel translation table is
+    @ Start with direct copies. Separate gates handle compositing and
+    @ indexed masks. Take pointed, unscaled sprites only.
+    @ A pixel translation table is
     @ allowed through: at 32bpp it is a ColourMap format descriptor, not
     @ a palette, and for a sprite already in the screen's format it has
     @ nothing to say.  52 + 512 exactly: the PRM's area values are +0
@@ -590,19 +603,21 @@ sv_check_left:
     TEQEQ   r9, r11
     BNE     sv_pass
 sv_scaled_ok:
-    @ Five of these are mode constants and six are not: the graphics
+    @ Seven mode values are constant, six window values are not: the graphics
     @ window and origin are set per redraw rectangle, so the Wimp
     @ changes them between one plot and the next.  Read the constants
     @ only when the mode or the output has changed under us.
     LDR     r9, [r12, #WS_SV_MODESTALE]
     TEQ     r9, #0
     BEQ     sv_haveconst
-    MOV     r9, #0
-    STR     r9, [r12, #WS_SV_MODESTALE]
     ADR     r0, sv_constvars
     ADD     r1, r12, #WS_SV_VDUVALS
     SWI     XOS_ReadVduVariables
     BVS     sv_pass
+    LDR     r9, [r12, #(WS_SV_VDUVALS + 24)]
+    STR     r9, [r12, #WS_FLAGS]
+    MOV     r9, #0
+    STR     r9, [r12, #WS_SV_MODESTALE]
 sv_haveconst:
     ADR     r0, sv_winvars
     ADD     r1, r12, #(WS_SV_VDUVALS + 24)  @ after the six mode constants
@@ -628,6 +643,8 @@ sv_haveconst:
     BNE     sv_pass                 @ matches type 5; 5:6:5 converts
     MOV     r10, #5
 sv_fmt:
+    TEQ     r7, #INDEXED
+    BEQ     sv_indexed_size
     TEQ     r7, r10                 @ the sprite is the screen's format
     BNE     sv_pass
     TEQ     r10, #4                 @ 8bpp: indices only copy when both
@@ -651,6 +668,7 @@ sv_nopal:
     MOV     r6, #1
     MOV     r6, r6, LSL r8          @ bytes per pixel
 
+sv_position:
     @ OS units to pixels, and the bottom-left origin to the top-left one
     @ the device works in.
     LDR     r8, [r1, #0]            @ XEigFactor
@@ -671,9 +689,7 @@ sv_nopal:
 
     LDR     r10, [r12, #WS_SV_ACCOFF]
     TEQ     r10, #0
-    BNE     sv_pass                 @ *SprBench turns it off to compare    @ Keep the biggest sprite seen, not the last: *SprBench replots it,
-    @ and the last one is usually a 128x128 wallpaper tile whose plot
-    @ rounds to nothing either way.
+    BNE     sv_pass                 @ *SprBench turns it off to compare
     MUL     r10, r7, r5
     LDR     r11, [r12, #WS_SV_LASTAREA]
     CMP     r10, r11
@@ -719,6 +735,10 @@ sv_nopal:
     STR     r11, [r10, #BLIT_CLIPY1]
 
     LDR     r0, [sp, #20]           @ original R5, before geometry
+    TST     r0, #8
+    LDRNE   r11, [sp, #28]          @ a non-null R7 here means indexed
+    CMPNE   r11, #0
+    BNE     sv_setup_indexed
     TST     r0, #0xFF00
     TSTEQ   r0, #8
     BNE     sv_setup_comp
@@ -821,6 +841,7 @@ sv_constvars:
     .word   9                       @ Log2BPP
     .word   12                      @ YWindLimit
     .word   3                       @ NColour -- the 16bpp layout split
+    .word   0                       @ ModeFlags, saved before reading window
     .word   -1
 sv_winvars:
     .word   0x80                    @ GWLCol
@@ -989,7 +1010,7 @@ sp_out:
 @ Reject translation tables, extension flags and all other GCOL actions.
 sv_check_comp:
     TEQ     r7, #0
-    BNE     sv_pass
+    BNE     sv_check_indexed
     BIC     r11, r5, #0xFF00
     TEQ     r11, #0
     TEQNE   r11, #8
@@ -1054,3 +1075,162 @@ sv_comp_flags:
     MOV     r11, #(F_SRC_VIRT + F_COMPOSITE)
     STR     r11, [r10, #BLIT_FLAGS]
     B       sv_submit
+
+@ BCMVideo advertises eight overlays, but the emulated DispmanX service
+@ supports the pointer only. GraphicsV 18 item 5 returns a word. The
+@ caller may ask for its size with a null buffer or supply fewer bytes.
+    .balign 4
+gv_overlay_count:
+    MOV     r4, #GraphicsV_Complete
+    CMP     r2, #1
+    STRBGE  r4, [r1]
+    CMP     r2, #2
+    STRBGE  r4, [r1, #1]
+    CMP     r2, #3
+    STRBGE  r4, [r1, #2]
+    CMP     r2, #4
+    STRBGE  r4, [r1, #3]
+    SUB     r2, r2, #4
+    MSR     CPSR_f, #0
+    LDMFD   sp!, {pc}
+
+@ Legacy modes 12 and 27 use eight pixels per word, with a matching four-bit mask.
+@ Only plain masked stores with a narrow translation table qualify.
+sv_check_indexed:
+    CMP     r5, #8
+    CMPEQ   r8, #44
+    LDREQ   r11, [r2, #spMode]
+    BNE     sv_pass
+    CMP     r11, #27
+    CMPNE   r11, #12
+    BNE     sv_pass
+    TST     r2, #3
+    BNE     sv_pass
+    CMP     r7, #0x8000
+    BLO     sv_pass
+    ADDS    r11, r7, #16
+    BCS     sv_pass
+    LDR     r10, [r2, #spWidth]
+    LDR     r11, [r2, #spHeight]
+    CMP     r10, #16
+    CMPLO   r11, #128
+    BHS     sv_pass
+    LDR     r0, [r2, #spRBit]
+    CMP     r0, #31
+    BNE     sv_pass
+    @ Require complete 32-pixel groups. Width is words minus one.
+    AND     r0, r10, #3
+    CMP     r0, #3
+    BNE     sv_pass
+    ADD     r10, r10, #1
+    ADD     r11, r11, #1
+    MUL     r0, r10, r11
+    ADD     r11, r8, r0, LSL #2
+    CMP     r11, r9
+    BNE     sv_pass
+    ADD     r11, r9, r0, LSL #2
+    LDR     r10, [r2]
+    CMP     r10, r11
+    BLO     sv_pass
+    ADDS    r10, r2, r11
+    BCS     sv_pass
+    MOV     r7, #INDEXED
+    B       sv_check_left
+
+sv_indexed_size:
+    CMP     r8, #5
+    LDREQ   r11, [r12, #WS_FLAGS]
+    CMPEQ   r11, #0x40              @ standard 32bpp Pi screen format only
+    BNE     sv_pass
+    LDR     r5, [r2, #spWidth]
+    ADD     r5, r5, #1
+    MOV     r5, r5, LSL #3
+    MOV     r6, #4
+    B       sv_position
+
+sv_setup_indexed:
+    LDR     r0, [r10, #BLIT_FEATURES]
+    AND     r0, r0, #(F_TABLE | F_MASK)
+    CMP     r0, #(F_TABLE | F_MASK)
+    BNE     sv_pass
+    @ Translate every time. Both the palette and the mask can change
+    @ in place without a pointer or mode change.
+    ADD     r0, r12, #WS_PALETTE
+    STR     r0, [r10, #BLIT_TRANS]
+    ADR     r1, sv_colours
+    MOV     r3, #16
+.Lcol:
+    LDRB    r4, [r11], #1
+    LDR     r4, [r1, r4, LSL #2]
+    STR     r4, [r0], #4
+    SUBS    r3, r3, #1
+    BNE     .Lcol
+
+    ADD     r1, r12, #WS_BITS
+    STR     r1, [r10, #BLIT_MASK]
+    MOV     r0, r5, LSR #3
+    STR     r0, [r10, #BLIT_MSTRIDE]
+    MUL     r6, r7, r0
+    LDR     r0, [r2, #spTrans]
+    ADD     r0, r2, r0
+    STMFD   sp!, {r2,r5,r7,r10}
+    LDR     r3, =0x11111111
+    LDR     r4, =0x03030303
+    LDR     r11, =0x41041
+
+    @ Each word holds eight four-bit mask pixels. Gather one bit per
+    @ nibble into pairs, then multiply by 1 + 2^6 + 2^12 + 2^18.
+    @ Bits 18..25 contain those pairs in their original order.
+    .macro pack8 reg
+    AND     r9, \reg, r3
+    RSB     r10, r9, r9, LSL #4
+    CMP     \reg, r10               @ reject partial mask nibbles
+    BNE     .Lmask_pass
+    ORR     r9, r9, r9, LSR #3
+    AND     r9, r9, r4
+    MUL     \reg, r9, r11           @ gather four bit pairs at bit 18
+    MOV     \reg, \reg, LSR #18
+    .endm
+.Lpack:
+    LDMIA   r0!, {r2,r5,r7,r8}
+    @ Borders and solid interiors commonly cover entire groups.
+    ORR     r9, r2, r5
+    ORR     r10, r7, r8
+    ORRS    r9, r9, r10
+    BEQ     .Lstore_mask
+    AND     r9, r2, r5
+    AND     r10, r7, r8
+    AND     r9, r9, r10
+    CMN     r9, #1
+    BEQ     .Lstore_mask
+    pack8   r2
+    pack8   r5
+    pack8   r7
+    pack8   r8
+    UXTB    r9, r2
+    BFI     r9, r5, #8, #8
+    BFI     r9, r7, #16, #8
+    ORR     r9, r9, r8, LSL #24
+.Lstore_mask:
+    STR     r9, [r1], #4
+    SUBS    r6, r6, #4
+    BNE     .Lpack
+    LDMFD   sp!, {r2,r5,r7,r10}
+    MOV     r0, #4
+    STR     r0, [r10, #BLIT_MASKBPP]
+    MOV     r0, #(F_SRC_VIRT | F_TABLE | F_MASK)
+    STR     r0, [r10, #BLIT_FLAGS]
+    B       sv_submit
+.Lmask_pass:
+    LDMFD   sp!, {r2,r5,r7,r10}
+    B       sv_pass
+    .ltorg
+
+@ A narrow table byte gives each channel two high bits plus a shared
+@ two-bit tint. Replicate the resulting nibbles across each channel.
+sv_colours:
+    .set ix, 0
+    .rept 256
+    .word (((ix & 3) * 0x010101) | (ix & 12) | ((ix & 48) << 6) | ((ix & 192) << 12)) * 17
+    .set ix, ix + 1
+    .endr

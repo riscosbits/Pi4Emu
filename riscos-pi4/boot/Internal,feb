@@ -1,0 +1,8 @@
+| On a private copy only. Export the two original scripts and run prepare.py first.
+IfThere SDFS::0.$.!Boot.Resources.Pi4Boot Then Error Already installed
+IfThere SDFS::0.$.Pi4Boot.HostFS Then Echo Found Pi4Boot Else Error Missing Pi4Boot
+IfThere <Obey$Dir>.NewPre Then Echo Found PreDesk script Else Error Missing NewPre
+IfThere <Obey$Dir>.NewNet Then Echo Found Internet script Else Error Missing NewNet
+Copy <Obey$Dir>.NewPre SDFS::0.$.!Boot.Choices.Boot.PreDesk.ZPi4Host ~C~Q~D~P~VF
+Copy <Obey$Dir>.NewNet SDFS::0.$.!Boot.Choices.Internet.Startup ~C~Q~D~P~VF
+Rename SDFS::0.$.Pi4Boot SDFS::0.$.!Boot.Resources.Pi4Boot

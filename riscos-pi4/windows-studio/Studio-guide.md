@@ -2,7 +2,32 @@
 
 Open [Pi4.exe](Pi4.exe). Shut down RISC OS in any earlier emulator using the same SD first. The existing [CPU launcher](Start-Pi4-CPU.cmd) remains available.
 
+## Setting up HostFS boot
+
+Start with a fresh extraction and select **SDFS** on the Machine page.
+The first boot needs the matching base card. Leave the shared folder
+empty for setup. At the RISC OS desktop press F12 and enter
+
+```text
+Run SDFS::0.$.!Boot.Resources.Pi4Boot.SetupHost
+```
+
+Wait for the completion message. The copy may take several minutes.
+Press Return, shut down RISC OS, close the display and choose **HostFS**
+in Pi4.exe. Save or start to remember the choice. Both profiles share
+HostFS-531. Their SD overlays, backups and settings stay separate.
+
+SetupHost copies the boot files and standard desktop folders once. It
+stops if it finds a conflicting destination. Changes on the two drives
+do not synchronise. Back up the shared folder separately. If setup is
+interrupted, preserve the partial folder and retry with an empty share.
+For the original desktop you can select SDFS at any time while stopped.
+
 ## First start
+
+Open Pi4.exe and choose Boot from on the Machine page. SDFS uses the original SD desktop. HostFS runs !Boot from the shared folder using a separate startup SD. Both options use the built-in 5.31 ROM and share HostFS-531. Save or Start Pi 4 remembers the choice. Shut down RISC OS and close its display before switching drives.
+
+Each boot drive keeps its own settings, writable SD and SD backups. For direct startup use Pi4.exe /start 531 for SDFS or Pi4.exe /start hostfs for HostFS. HostFS is available when State/Pi4-HostFS.qcow2 is installed.
 
 1. On **Machine**, choose the ROM and RAM. The first launch selects the existing 5.31 development system, 4 GB and a 60 Hz guest refresh. The original 2 GB configuration is available. Older ROMs may need their original desktop files.
 2. Leave **Native monitor size** on **RISC OS default** to keep the saved screen mode. If RISC OS uses Native, select **1920 Ã— 1080** here to advertise a full HD monitor. **Automatic** colour order selects normal for the original 5.30 ROM and swaps red and blue for 5.31 and newer imports. If a new ROM swaps those colours, choose **Normal**.
@@ -13,7 +38,7 @@ To start a particular ROM from Windows, select that profile, then choose **ROMs 
 
 From a command prompt, `Pi4.exe /start` starts the last saved profile. `Pi4.exe /start 531` selects the development profile. Imported ROMs use their 16-character directory names as IDs. A missing or unreadable profile opens the settings window with a warning so you can check the files. The launcher leaves the affected folders untouched.
 
-RISC OS 5.31 uses the same writable SD and [HostFS-531](HostFS-531) as the existing CPU launcher. The original 5.30 profile uses its separate SD and [HostFS](HostFS). HostFS gives the guest write access to the files in that folder. HostNet uses Windows sockets. The HostNet switch controls the host socket service, so a loaded guest module can still be present when sockets are off. The normal desktop boot synchronises the guest clock with Windows.
+RISC OS 5.31 uses the same writable SD and [HostFS-531](HostFS-531) as the existing CPU launcher. The original 5.30 profile uses its separate SD and [HostFS](HostFS). The launcher creates the default HostFS-531 folder on first start or when you choose **Open HostFS**. HostFS gives the guest write access to the files in that folder. HostNet uses Windows sockets. The HostNet switch controls the host socket service, so a loaded guest module can still be present when sockets are off. The normal desktop boot synchronises the guest clock with Windows.
 
 HostNet supplies socket access through Windows. Do not expect a DHCP lease on a virtual USB adaptor. LAN broadcast discovery for Access and ShareFS is still unverified. A working browser alone does not establish that those protocols work.
 
@@ -68,9 +93,9 @@ For temporary RAM allow 1 GB of free commit space and the guest RAM size plus 2 
 
 This is optional and off initially. Turn on **Enable Control Bridge** on **Machine** before starting. Local applications running with your Windows account can then inspect the emulated screen and RAM, send input, use that profile's HostFS and issue guest commands. Use it only with trusted programs and ROMs. It uses an account-restricted Windows named pipe and private QEMU standard streams. There is no TCP control listener.
 
-1. Wait for the RISC OS desktop. Leave the guest keyboard free, then select **Control Bridge â†’ Connect**. If the module is offline this sends F12 and loads `HostFS:$.PiControl` through the guest keyboard. Alternatively, double-click **PiControl** on HostFS. The launcher places the module there when the bridge is enabled.
+1. Wait for the RISC OS desktop. Leave the guest keyboard free, then select **Control Bridge â†’ Connect**. If offline, Connect sends F12 and loads the matching HostFS copy of `!Boot.Choices.Boot.PreDesk.ZPi4Ctl`. If that copy is missing or different, the launcher supplies PiControl inside `!Boot.Resources.Pi4Boot` or, on shares without that directory, at the HostFS root. Enabling the bridge alone creates no module file. Existing copies are left in place.
 2. Run `Pi4Memory`, `Time`, `HostNetInfo` or another non-interactive command in the command box. Up and Down recall previous commands. The bridge captures text, exit status and RISC OS errors. The command line shares the guest's current directory and system variables.
-3. **Load at startupâ€¦** optionally copies the module to `SDFS::0.$.!Boot.Choices.Boot.PreDesk.ZPi4Ctl`. It stays dormant when the bridge is disabled. To uninstall automatic loading, remove only that PreDesk file after verifying it is your PiControl module. Closing the emulator ends the control connection.
+3. **Load at startupâ€¦** optionally copies the module to `!Boot.Choices.Boot.PreDesk.ZPi4Ctl` on the selected boot drive. It stays dormant when the bridge is disabled. To uninstall automatic loading, remove only that PreDesk file after verifying it is your PiControl module. Closing the emulator ends the control connection.
 
 Avoid interactive CLI programs, commands that wait for a key and commands that replace the current application. Use the keyboard tools for interactive applications. Guest commands accept one printable ASCII line up to 1,023 characters. Output is capped at 256 KiB. A timeout does not forcibly abort an executing guest command. Choose **Late result** or run `Pi4Control result` to collect a completed reply before repeating a command.
 
@@ -167,7 +192,7 @@ The startup log is `State\Pi4-last.log`. The Direct3D log is `Pi4-Studio\dx11-de
 2. Open the [performance viewer](Pi4-Performance.html) and choose the `dx11-debug.txt` file from the `Pi4-Studio` folder. The viewer reads the file locally. There is no need to enable the bridge.
 3. Choose the session and guest resolution. The chart shows Windows redraws and guest screen uploads during mouse activity. The numbers above it cover all matching samples. Reopen the log to refresh it.
 
-If the window is larger than the desktop, the last recorded mapping should show 1:1. Smaller windows scale both dimensions together. Older logs have no timed motion samples. The viewer can show their counters but cannot calculate a redraw rate from them.
+Larger and smaller windows fit the whole desktop with square pixels and borders where needed. Right-click the title bar and enable **Centre at 1:1 in larger windows** to keep native pixels with borders after enlarging the window. Clear it to resume upscaling. **Native size (1:1)** resizes the window to the guest size when it fits. Full screen always fits the monitor. Older logs have no timed motion samples. The viewer can show their counters but cannot calculate a redraw rate from them.
 
 ## What changed in this build
 

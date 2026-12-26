@@ -157,6 +157,7 @@ static const wchar_t DX11_TITLE[] = L"RISC OS 5 — Raspberry Pi 4 (QEMU)";
 #define DX11_SC_LOADSNAP 0x0100
 #define DX11_SC_NATIVE   0x0130
 #define DX11_SC_FULLSCREEN 0x0140
+#define DX11_SC_CENTRE   0x0150
 
 /* ... and for the HostNet switch, and the note under it. */
 #define DX11_SC_HOSTNET      0x0110
@@ -227,14 +228,16 @@ struct GuestView {
 };
 
 static bool fullscreen;
+static bool centre_native;
 static GuestView guest_view(RECT client, int gw, int gh)
 {
     int cw = client.right - client.left, ch = client.bottom - client.top;
     if (cw <= 0 || ch <= 0 || gw <= 0 || gh <= 0) {
         return {};
     }
-    /* Windowed mode caps scaling at 1:1. Full screen fits the monitor. */
-    if (!fullscreen && cw >= gw && ch >= gh) {
+    /* Fit both larger and smaller windows. The native-size command
+     * resizes the client itself. Input uses this same fitted rectangle. */
+    if (centre_native && !fullscreen && cw >= gw && ch >= gh) {
         return { (cw - gw) / 2, (ch - gh) / 2, gw, gh };
     }
     int w = cw, h = ch;
@@ -841,6 +844,13 @@ static LRESULT CALLBACK dx11_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
             repaint = true;
             return 0;
         }
+        if ((w & 0xfff0) == DX11_SC_CENTRE) {
+            centre_native = !centre_native;
+            CheckMenuItem(GetSystemMenu(h, FALSE), DX11_SC_CENTRE,
+                          MF_BYCOMMAND | (centre_native ? MF_CHECKED : MF_UNCHECKED));
+            repaint = true;
+            return 0;
+        }
         if ((w & 0xfff0) == DX11_SC_NATIVE) {
             if (IsZoomed(h)) ShowWindow(h, SW_RESTORE);
             manual_size = false;
@@ -896,6 +906,7 @@ static bool dx11_create_window(void)
     if (sm) {
         AppendMenuW(sm, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sm, MF_STRING, DX11_SC_FULLSCREEN, L"Full screen\tCtrl+Alt+F");
+        AppendMenuW(sm, MF_STRING, DX11_SC_CENTRE, L"Centre at 1:1 in larger windows");
         AppendMenuW(sm, MF_STRING, DX11_SC_NATIVE, L"Native size (1:1)");
         AppendMenuW(sm, MF_STRING, DX11_SC_LOADSNAP, L"Load snapshot\tDesktop");
     }

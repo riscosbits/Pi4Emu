@@ -11,6 +11,15 @@ eight of them.  Under emulation that CPU work is the slow part.
 handing the rectangle to the `riscos-blitter` device, and passes
 everything else through untouched.
 
+## Overlay capability on Pi4Emu
+
+GVFill 1.05 and later answer [GraphicsV 18, item 5](https://www.riscosopen.org/wiki/documentation/show/GraphicsV%2018)
+for BCMVideo (driver 0). It reports zero overlays because the emulated
+DispmanX service accepts only the hardware pointer. Drivers with other
+numbers and unrelated queries pass through. The stock ROM can still report
+eight before GVFill loads. For a zero-length request R2 returns -4. For
+a four-byte request the result word and R2 both return zero.
+
 ## What it takes on
 
 **Fills — any plain colour, at any whole-byte screen depth.**  The
@@ -22,10 +31,9 @@ shortest byte pattern it repeats at — one byte for an 8bpp plain
 colour, so the device memsets — which also keeps odd widths fillable
 (the device refuses a width the pattern does not divide).
 
-**Sprites — pointed at, the screen's own pixel format, and
-only while output is the screen.**  `OS_ReadVduVariables` answers for
+**Direct sprite copies** require a pointer, matching pixel format and screen output.  `OS_ReadVduVariables` answers for
 whatever VDU output is current, and a boot's first plots go into a
-sprite — so the six mode constants are cached only while output is the
+sprite — so the mode constants are cached only while output is the
 screen and re-read on every switch (`Service_SwitchingOutputToSprite`,
 whose R4 is the sprite output now goes to, 0 for the screen), and any
 plot attempted while output is a sprite is passed to SpriteExtend:
@@ -36,13 +44,22 @@ old type-5 sprites genuinely need conversion and are passed up), the
 plot must be a plain store, not really scaling, and whole-pixel at the
 left edge; the right edge may stop mid-word, at any depth.  At 8bpp a
 sprite that carries its own palette is passed up too: byte indices
-only copy when both sides mean the same colours by them.  A pixel
-translation table is allowed through only where it has nothing to say
-(same-format sprites); cross-depth plots — every desktop sprite onto
-an 8bpp screen — are passed to SpriteExtend, which really converts
-them.
+only copy when both sides mean the same colours by them.
 
-**GVFill 1.04 on a 32bpp screen** handles unscaled type 6 sprites with
+**Masked 16-colour icons in GVFill 1.06** use the host blitter on standard
+32bpp Pi screens (ModeFlags 0x40). This covers unscaled mode 12 and 27
+sprites with a 44-byte header, no pixel padding, an adjacent four-bit
+mask, action 8 and a narrow translation table. Width must be 32, 64, 96
+or 128 pixels and height at most 128. Other indexed plots continue
+through SpriteExtend.
+
+For each plot GVFill expands the 16 translation bytes to screen colours
+and packs the mask into one bit per pixel. A mask nibble must be zero
+or 15. The host clips and draws the result with its existing table and
+mask operations. This uses 2 KiB of mask workspace per module instance.
+Changes to icon data at the same address take effect on the next plot.
+
+**GVFill 1.04 and later on a 32bpp screen** handles unscaled type 6 sprites with
 a separate one-bit mask or eight-bit alpha plane and constant translucency.
 It tests OS_SpriteOp 564's action bit 3 before applying any mask. A
 plain store ignores the mask even when the sprite contains one. This

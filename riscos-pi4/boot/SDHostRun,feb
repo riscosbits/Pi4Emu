@@ -1,0 +1,6 @@
+| Pi4Emu - mount HostFS from SD before selecting the main !Boot.
+RMEnsure HostFS 2.05 RMLoad SDFS::0.$.!Boot.Resources.Pi4Boot.HostFS
+HostFSTime
+Set Pi4$Start SDFS::0.$.!Boot.SDRun
+IfThere HostFS:$.!Boot.!Run Then IfThere HostFS:$.!Boot.Resources.Pi4Boot.Pi4Start Then Set Pi4$Start HostFS:$.!Boot.Resources.Pi4Boot.Pi4Start
+Run <Pi4$Start>

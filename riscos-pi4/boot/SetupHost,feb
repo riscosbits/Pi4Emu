@@ -1,0 +1,24 @@
+| Run once from the standard Pi4Emu SDFS desktop with an empty HostFS share.
+IfThere SDFS::0.$.!Boot.SDRun Then Error Select SDFS in Pi4.exe before running SetupHost
+IfThere SDFS::0.$.!Boot.Resources.Pi4Boot.StartHost Then Echo Checking HostFS Else Error Missing startup files
+IfThere HostFS:$.!Boot Then Error HostFS already contains !Boot
+IfThere HostFS:$.Apps Then Error HostFS already contains Apps
+IfThere HostFS:$.Documents Then Error HostFS already contains Documents
+IfThere HostFS:$.Utilities Then Error HostFS already contains Utilities
+IfThere HostFS:$.Printing Then Error HostFS already contains Printing
+IfThere HostFS:$.Programming Then Error HostFS already contains Programming
+IfThere HostFS:$.Diversions Then Error HostFS already contains Diversions
+IfThere HostFS:$.Public Then Error HostFS already contains Public
+IfThere HostFS:$.Sources Then Error HostFS already contains Sources
+IfThere SDFS::0.$.!Boot Then Copy SDFS::0.$.!Boot HostFS:$.!Boot R~C~V~Q~D~P
+IfThere SDFS::0.$.Apps Then Copy SDFS::0.$.Apps HostFS:$.Apps R~C~V~Q~D~P
+IfThere SDFS::0.$.Documents Then Copy SDFS::0.$.Documents HostFS:$.Documents R~C~V~Q~D~P
+IfThere SDFS::0.$.Utilities Then Copy SDFS::0.$.Utilities HostFS:$.Utilities R~C~V~Q~D~P
+IfThere SDFS::0.$.Printing Then Copy SDFS::0.$.Printing HostFS:$.Printing R~C~V~Q~D~P
+IfThere SDFS::0.$.Programming Then Copy SDFS::0.$.Programming HostFS:$.Programming R~C~V~Q~D~P
+IfThere SDFS::0.$.Diversions Then Copy SDFS::0.$.Diversions HostFS:$.Diversions R~C~V~Q~D~P
+IfThere SDFS::0.$.Public Then Copy SDFS::0.$.Public HostFS:$.Public R~C~V~Q~D~P
+IfThere SDFS::0.$.Sources Then Copy SDFS::0.$.Sources HostFS:$.Sources R~C~V~Q~D~P
+IfThere HostFS:$.!Boot.!Run Then Echo Shared boot copied Else Error Missing shared !Boot
+Copy SDFS::0.$.!Boot.Resources.Pi4Boot.StartHost HostFS:$.!Boot.Resources.Pi4Boot.Pi4Start ~C~Q~D~P~V
+Echo Done. Shut down RISC OS and select HostFS in Pi4.exe.

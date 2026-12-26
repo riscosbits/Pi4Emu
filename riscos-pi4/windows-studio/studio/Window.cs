@@ -16,7 +16,10 @@ internal sealed class Window : PanelForm {
     readonly List<Control> debugButtons=new List<Control>();
     readonly Color selected=Color.FromArgb(41,70,89);
     const string LogName="Pi4-last.log";
-    ComboBox rom,memory,mode,refresh,order,dnsMode;
+    ComboBox rom,boot,memory,mode,refresh,order,dnsMode;
+    readonly Profile hostProfile=Profile.HostProfile();
+    string sdBase,hostBase;
+    bool changingBoot;
     TextBox dnsAddress;
     Label dnsNote,dnsDetected;
     CheckBox sound,network,control,relative,redraw,fileRam;
@@ -35,7 +38,12 @@ internal sealed class Window : PanelForm {
     readonly System.Windows.Forms.Timer poll=new System.Windows.Forms.Timer{Interval=2400};
     bool checking;
     Label live;
-    Profile Selected { get { return (Profile)rom.SelectedItem; } }
+    Profile Selected {
+        get {
+            Profile p=(Profile)rom.SelectedItem;
+            return p!=null && p.Id=="531" && boot.SelectedIndex==1 ? hostProfile : p;
+        }
+    }
     public Window(bool quick,string requested=null):base(788,578,"Pi 4  ·  RISC OS") {
         Panel rail=Area(this,Navy,0,0,182,578);
         LabelAt(rail,"Pi 4",22,24,136,58,27,true).ForeColor=Color.White;
@@ -78,9 +86,21 @@ internal sealed class Window : PanelForm {
         Settings s;
         try { s=Settings.Load(); }
         catch(Exception ex) { s=new Settings();startupWarning="Could not read settings. Defaults are shown.\n"+ex.Message; }
-        SelectBase(s.BaseImage);
+        sdBase=s.BaseImage;
+        SelectBase(sdBase);
         choices[s.Profile]=s;
-        LoadRom(requested??s.Profile);
+        bool host=requested=="hostfs";
+        if (requested==null) {
+            try { host=Settings.LastWasHost(); }
+            catch (Exception e) { startupWarning="Check the boot drive before starting. "+e.Message; }
+        }
+        if (host && !File.Exists(hostProfile.Card)) {
+            startupWarning="The HostFS boot card is missing. Check the boot drive before starting.";
+            host=false;
+            requested="531";
+        }
+        if (host) boot.SelectedIndex=1;
+        LoadRom(host?"531":requested??s.Profile);
         Navigate(0);
         UpdateState();
         FormClosing+=delegate(object sender,FormClosingEventArgs e){
@@ -108,10 +128,22 @@ internal sealed class Window : PanelForm {
     }
     void MachinePage() {
         Panel p=pages[0];
-        Note(p,"Settings are saved per ROM. Use Configure → Screen → Set for a persistent mode.",28,60,550,30);
-        LabelAt(p,"RISC OS ROM",28,106,535,24,10,true);
-        rom=Choices(p,28,135,548);
-        rom.SelectedIndexChanged+=delegate { Describe(); };
+        Note(p,"Choose a ROM and boot drive. Save or Start Pi 4 remembers your selection.",28,60,550,30);
+        LabelAt(p,"RISC OS ROM",28,106,340,24,10,true);
+        LabelAt(p,"Boot from",391,106,185,24,10,true);
+        rom=Choices(p,28,135,345);
+        rom.DropDownWidth=548;
+        boot=Choices(p,391,135,185,"SDFS","HostFS");
+        boot.AccessibleName="Boot from";
+        boot.SelectedIndexChanged+=delegate { if (!changingBoot) Describe(); };
+        rom.SelectedIndexChanged+=delegate {
+            Profile pRom=(Profile)rom.SelectedItem;
+            changingBoot=true;
+            boot.Enabled=pRom!=null && pRom.Id=="531" && File.Exists(hostProfile.Card);
+            if (!boot.Enabled) boot.SelectedIndex=0;
+            changingBoot=false;
+            Describe();
+        };
         LabelAt(p,"Memory",28,181,260,25,10,true);
         LabelAt(p,"Guest refresh rate",310,181,260,25,10,true);
         memory=Choices(p,28,210,265);
@@ -162,12 +194,15 @@ internal sealed class Window : PanelForm {
         Note(p,"Select a ROM on the Machine page to change the active profile.",28,60,550,30);
         summary=LabelAt(p,"",28,102,544,47,11,true);
         driveInfo=Note(p,"",28,155,546,91);driveInfo.AutoEllipsis=true;
-        Button open=ActionAt(p,"Open HostFS",28,259,125,delegate { OpenLocal(Selected.Share); });
+        Button open=ActionAt(p,"Open HostFS",28,259,125,delegate {
+            try { Selected.EnsureShare(); OpenLocal(Selected.Share); }
+            catch (Exception ex) { Warn(ex.Message); }
+        });
         open.AccessibleDescription="Open the active shared drive in File Explorer";
         idleOnly.Add(ActionAt(p,"Back up SD",161,259,124,delegate { Backup(); }));
         idleOnly.Add(ActionAt(p,"Restore SD…",293,259,122,delegate { Restore(); }));
         ActionAt(p,"Show backups",423,259,153,delegate {
-            string d=Util.Here("State","Backups");Directory.CreateDirectory(d);OpenLocal(d);
+            string d=Selected.BackupDir;Directory.CreateDirectory(d);OpenLocal(d);
         });
         Area(p,Pale,28,320,548,2);
         LabelAt(p,"Try another ROM",28,340,539,30,12,true);
@@ -263,19 +298,27 @@ internal sealed class Window : PanelForm {
         if (p==null) return;
         if (shownProfile!=null) {
             Settings previous=ReadForm();
-            previous.Profile=shownProfile;
+            previous.Profile=shownProfile=="hostfs"?"531":shownProfile;
             choices[shownProfile]=previous;
+            if (shownProfile=="hostfs") hostBase=baseImage; else sdBase=baseImage;
         }
         Settings s;
-        if (!choices.TryGetValue(p.Id,out s)) {
-            try { s=Settings.Load(p.Id); }
+        if (!choices.TryGetValue(p.Key,out s)) {
+            try {
+                if (p.HostBoot) {
+                    s=Settings.Load(null,true);
+                    hostBase=s.BaseImage;
+                    if (s.Profile!=p.Id) s=Settings.Load(p.Id,true);
+                } else s=Settings.Load(p.Id);
+            }
             catch(Exception ex) {
                 s=new Settings{Profile=p.Id};
                 string message="Unable to read this ROM’s settings. Defaults are shown.\n"+ex.Message;
                 if (Visible) Warn(message); else startupWarning=message;
             }
         }
-        shownProfile=p.Id;
+        shownProfile=p.Key;
+        SelectBase(p.HostBoot?hostBase:sdBase);
         memory.Items.Clear();memory.Items.Add("2 GB");memory.Items.Add("4 GB");
         if (p.Specialist) memory.Items.Add("8 GB  ·  experimental");
         SetMemory(s.Memory);
@@ -339,11 +382,11 @@ internal sealed class Window : PanelForm {
         foreach (Control c in debugButtons) c.Enabled=command.Enabled;
         bridgeInfo.Text=bridge!=null?
             "At the idle RISC OS desktop, click Connect once. Enter a non-interactive command such as Pi4Memory, Time or HostNetInfo below.":
-            control.Checked?"Start the Pi to connect. The bridge places PiControl,ffa in HostFS and accepts local clients while this session runs.":
+            control.Checked?"Start the Pi to connect. Connect loads PiControl if needed. The bridge accepts local clients while this session runs.":
             "Enable Control Bridge on the Machine page before starting. You can then run RISC OS commands here or use Pi4Control.exe.";
     }
     void SaveSettings() {
-        try { ReadForm().Save();SetState("Settings saved"); }
+        try { ReadForm().Save(Selected.HostBoot);SetState("Settings saved"); }
         catch (Exception e) { Warn(e.Message); }
     }
     void SaveShortcut() {
@@ -357,7 +400,7 @@ internal sealed class Window : PanelForm {
             if (d.ShowDialog(this)!=DialogResult.OK) return;
             try {
                 if (File.Exists(d.FileName)) throw new IOException("Choose a new name. Existing shortcuts are preserved.");
-                ReadForm().Save();
+                ReadForm().Save(p.HostBoot);
                 Shortcut.Create(d.FileName,p);
                 SetState("Profile and shortcut saved");
             } catch(Exception e) { Warn(e.Message); }
@@ -391,7 +434,7 @@ internal sealed class Window : PanelForm {
     }
     async void Restore() {
         Profile p=Selected;
-        string dir=Util.Here("State","Backups");
+        string dir=p.BackupDir;
         if (!Directory.Exists(dir) || Directory.GetFiles(dir,p.Id+"-*.qcow2").Length==0) {
             Warn("There are no SD backups for this profile yet.");return;
         }
@@ -433,7 +476,7 @@ internal sealed class Window : PanelForm {
     async void Command(string action) {
         Bridge b=bridge;
         if (b==null || executing) return;
-        if (action=="install" && !Confirm("Copy PiControl to !Boot.Choices.Boot.PreDesk.ZPi4Ctl on this SD? It will connect on each boot with Control Bridge enabled.")) return;
+        if (action=="install" && !Confirm("Copy PiControl to !Boot.Choices.Boot.PreDesk.ZPi4Ctl in the active boot folder? It will connect on each boot with Control Bridge enabled.")) return;
         string text=command.Text;
         if (action=="run" && String.IsNullOrWhiteSpace(text)) return;
         executing=true;UpdateState();
@@ -475,6 +518,10 @@ internal sealed class Window : PanelForm {
         if (busy || running) return;
         Settings s=ReadForm();
         Settings saved=ReadForm();
+        if (Selected.HostBoot &&
+            (!File.Exists(Path.Combine(Selected.Share,"!Boot","!Run,feb")) ||
+             !File.Exists(Path.Combine(Selected.Share,"!Boot","Resources","Pi4Boot","Pi4Start,feb"))) &&
+            !Confirm("HostFS boot files appear to be missing. Continue with the SD fallback?")) return;
         if (Profile.Portable && !File.Exists(Profile.BasePath(s))) {
             DialogResult choice=MessageBox.Show(this,
                 "Download the RISC OS Pi 5.30 SD image from www.riscosopen.org?\n\n"+
@@ -516,7 +563,7 @@ internal sealed class Window : PanelForm {
         SetState(Profile.Portable || !String.IsNullOrEmpty(s.BaseImage)?"Checking the base card and starting RISC OS…":"Starting RISC OS…");
         try {
             List<string> args=await Task.Run(()=>Machine.Arguments(p,s,false));
-            saved.Save();
+            saved.Save(p.HostBoot);
             Qmp machine=await Task.Run(()=>new Qmp(Machine.Exe,args,s.FullCopy,Util.Here("State",LogName)));
             using (machine) {
                 running=true; busy=false;

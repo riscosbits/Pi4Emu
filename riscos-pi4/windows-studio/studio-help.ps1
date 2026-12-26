@@ -6,7 +6,7 @@ $target="Studio-guide"
 if ($Portable) {
     $target="Portable-guide"
     $guide=$guide.Replace('Shut down RISC OS in any earlier emulator using the same SD first. The existing [CPU launcher](Start-Pi4-CPU.cmd) remains available.',
-        'Extract the full ZIP into a new writable folder first. Keep [Pi4-portable.txt](Pi4-portable.txt) next to the launcher. The ZIP contains a clean writable SD layer and an empty HostFS folder. On first start, choose **Yes** to download the 5.30 SD archive from RISC OS Open, or **No** to select a matching card.img or RISCOSPi.5.30.zip. Allow 3 GB free.')
+        'Extract the full ZIP into a new writable folder first. Keep [Pi4-portable.txt](Pi4-portable.txt) next to the launcher. The ZIP contains a clean writable SD layer and an empty HostFS folder. On first start, choose **Yes** to download the 5.30 SD archive from RISC OS Open, or **No** to select a matching card.img or RISCOSPi.5.30.zip. Allow 5 GB free.')
     $guide=$guide.Replace('RISC OS 5.31 uses the same writable SD and [HostFS-531](HostFS-531) as the existing CPU launcher. The original 5.30 profile uses its separate SD and [HostFS](HostFS).',
         'RISC OS 5.31 uses a writable SD and [HostFS-531](HostFS-531) in the portable folder. Other ROMs can be imported.')
     $guide=$guide.Replace('**Use original** returns to the original Desktop location. The previous launchers still expect the original path.',

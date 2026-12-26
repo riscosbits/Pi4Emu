@@ -24,10 +24,17 @@ internal sealed class Settings {
     public bool FullCopy = false, RelativePC = false, FileRam = false;
     public string BaseImage = "";
     public static string PathName { get { return Util.Here("State","Pi4.json"); } }
-    static string ProfilePath(string id) {
+    static string LastBoot { get { return Util.Here("State","Pi4-Boot.txt"); } }
+    public static bool LastWasHost() {
+        return File.Exists(LastBoot) && Util.Utf8.GetString(Util.ReadSmall(LastBoot,64)).Trim()=="HostFS";
+    }
+    static string SettingsPath(bool host) {
+        return host ? Util.Here("State","Pi4-HostFS.json") : PathName;
+    }
+    static string ProfilePath(string id,bool host) {
         if (!Regex.IsMatch(id??"", @"\A(?:530|531|[a-f0-9]{16})\z"))
             throw new InvalidDataException("Invalid ROM profile number.");
-        return Util.Here("State","Profiles",id+".json");
+        return Util.Here("State",host?"HostFS-Profiles":"Profiles",id+".json");
     }
     public static readonly string[] Sizes = {"", "640x480", "800x600", "1024x768", "1152x720", "1280x720",
         "1280x800", "1280x1024", "1440x900", "1600x1200", "1920x1080", "1920x1200"};
@@ -42,19 +49,22 @@ internal sealed class Settings {
             String.IsNullOrWhiteSpace(Profile))
             throw new InvalidDataException("Check memory, refresh rate, monitor, ROM and colour order.");
     }
-    public void Save() {
+    public void Save(bool host=false) {
         Validate();
+        if (host && Profile!="531") throw new InvalidOperationException("HostFS boot requires the built-in 5.31 ROM.");
         // A shared base-image override belongs to this installation.
         // All other choices, including bridge access, belong to the ROM.
         Settings perRom=(Settings)MemberwiseClone();
         perRom.BaseImage="";
-        string path=ProfilePath(Profile);
+        string path=ProfilePath(Profile,host);
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         Util.Atomic(path, Util.Utf8.GetBytes(Util.Encode(perRom)+Environment.NewLine), true);
-        Util.Atomic(PathName, Util.Utf8.GetBytes(Util.Encode(this) + Environment.NewLine), true);
+        Util.Atomic(SettingsPath(host), Util.Utf8.GetBytes(Util.Encode(this) + Environment.NewLine), true);
+        if (host || File.Exists(LastBoot))
+            Util.Atomic(LastBoot,Util.Utf8.GetBytes(host?"HostFS":"SDFS"),true);
     }
-    public static Settings Load(string id=null) {
-        string path=id==null?PathName:ProfilePath(id);
+    public static Settings Load(string id=null,bool host=false) {
+        string path=id==null?SettingsPath(host):ProfilePath(id,host);
         if (!File.Exists(path)) return new Settings{Profile=id??"531"};
         Settings s = Util.Json().Deserialize<Settings>(Util.Utf8.GetString(Util.ReadSmall(path, 16384)));
         if (s == null) throw new InvalidDataException("Empty settings file.");
@@ -124,6 +134,18 @@ internal sealed class Profile {
     public const string Cmos531 = "dd7c9859726cec5a61f3cf6c99ea0241a18bf95ed0cff847600b9164ea8abb8c";
     public string Id, Title, Image, Cmos, Card, Share, Digest, CmosHash;
     public bool Specialist;
+    public bool HostBoot { get; private set; }
+    public string Key { get { return HostBoot?"hostfs":Id; } }
+    public string BackupDir { get { return Util.Here("State",HostBoot?"HostFS-Backups":"Backups"); } }
+    // The HostFS card mounts the share and runs its !Boot. The standard
+    // card retains its independent SDFS boot, including on the same ROM.
+    public static Profile HostProfile() {
+        Profile p=Builtin(false);
+        p.HostBoot=true;
+        p.Title="RISC OS 5.31   /   HostFS boot";
+        p.Card=Util.Here("State","Pi4-HostFS.qcow2");
+        return p;
+    }
     public override string ToString() { return Title; }
     public static string Original { get { return Path.Combine(Environment.GetFolderPath(
         Environment.SpecialFolder.UserProfile), "Desktop", "Pi 4 Emu"); } }
@@ -217,7 +239,6 @@ internal sealed class Profile {
         s.Validate();
         if (s.Memory == 8 && (!Specialist || Digest==Hash530 || Digest==Hash531))
             throw new InvalidOperationException("Select a specialist 8 GB ROM, or choose 2 or 4 GB.");
-        if (!Directory.Exists(Share)) throw new DirectoryNotFoundException("Missing HostFS folder. " + Share);
         string backing;
         using (FileStream f = new FileStream(Card, FileMode.Open, FileAccess.Read, FileShare.None)) backing=CheckCard(f);
         if (!Portable && String.IsNullOrEmpty(s.BaseImage)) {
@@ -227,10 +248,19 @@ internal sealed class Profile {
         byte[] rom = Util.ReadSmall(Image, Rom.Limit);
         if (Digest != Util.Hash(rom) || CmosHash != Util.Hash(Util.ReadSmall(Cmos, 2052)))
             throw new InvalidDataException("The ROM or CMOS changed. Import the new image as a separate profile.");
-        return Rom.Size(rom) + 0x20000;
+        int offset = Rom.Size(rom) + 0x20000;
+        EnsureShare();
+        return offset;
+    }
+    public void EnsureShare() {
+        // ZIP tools can omit empty directories. Never replace a populated
+        // share, or silently recreate a missing imported profile.
+        if (Id == "531") Directory.CreateDirectory(Share);
+        else if (!Directory.Exists(Share))
+            throw new DirectoryNotFoundException("Missing HostFS folder. " + Share);
     }
     public string Backup() {
-        string dir = Util.Here("State","Backups");
+        string dir = BackupDir;
         Directory.CreateDirectory(dir);
         string final = Path.Combine(dir,Id + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".qcow2");
         string tmp = final + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -244,7 +274,7 @@ internal sealed class Profile {
         finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }
     public string Restore(string source) {
-        string dir=Util.Here("State","Backups");
+        string dir=BackupDir;
         if (!String.Equals(Path.GetDirectoryName(Path.GetFullPath(source)),dir,StringComparison.OrdinalIgnoreCase)
             || !Regex.IsMatch(Path.GetFileName(source),"^"+Regex.Escape(Id)+@"-\d{8}-\d{6}-\d{3}\.qcow2$"))
             throw new InvalidDataException("Select a backup made for this ROM profile.");

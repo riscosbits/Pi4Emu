@@ -8,6 +8,8 @@ using J = System.Collections.Generic.Dictionary<string,object>;
 namespace Pi4 {
 internal sealed class Share {
     public const string Module = "PiControl,ffa";
+    const string PreDesk = "!Boot/Choices/Boot/PreDesk/ZPi4Ctl,ffa";
+    const string Resources = "!Boot/Resources/Pi4Boot";
     readonly string root;
     static readonly Regex Devices = new Regex(@"^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)([ .]|$)",
         RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
@@ -78,7 +80,9 @@ internal sealed class Share {
         string path=Util.Str(args,"path"), type=Util.Str(args,"filetype","fff");
         if (type.Length!=0 && !Regex.IsMatch(type,@"\A[A-Fa-f0-9]{3}\z")) throw new ArgumentException("Use three hex digits or an empty filetype.");
         if (type.Length!=0 && !Suffix.IsMatch(path)) path+=","+type.ToLowerInvariant();
-        if (String.Equals(path,Module,StringComparison.OrdinalIgnoreCase)) throw new IOException("The bridge module is reserved.");
+        if (String.Equals(path,Module,StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(path,Resources+"/"+Module,StringComparison.OrdinalIgnoreCase))
+            throw new IOException("The bridge module is reserved.");
         string content=Util.Str(args,"content");
         byte[] data=Util.Flag(args,"base64",false)?Convert.FromBase64String(content):Latin.GetBytes(content);
         if (data.Length>1024*1024) throw new IOException("HostFS bridge writes are limited to 1 MB.");
@@ -86,18 +90,27 @@ internal sealed class Share {
         Util.Atomic(file,data,true);
         return file;
     }
-    // Never replace an existing, different user file. The user can also
-    // double-click this module in the HostFS filer instead of using F12.
-    public string PrepareModule() {
-        string path=Resolve(Module,false);
+    // A running bridge needs no bootstrap file. Resolve one only if the
+    // user requests a manual load or installs automatic loading on SD.
+    public string PrepareModule(out string guest) {
         byte[] bytes;
         using (Stream resource=typeof(Share).Assembly.GetManifestResourceStream("PiControl")) {
             if (resource==null) throw new IOException("Missing embedded PiControl module.");
             bytes=new BinaryReader(resource).ReadBytes((int)resource.Length);
         }
+        string installed=Resolve(PreDesk,false);
+        if (File.Exists(installed) && new FileInfo(installed).Length==bytes.Length &&
+            Util.Hash(Util.ReadSmall(installed,65536))==Util.Hash(bytes)) {
+            guest="HostFS:$.!Boot.Choices.Boot.PreDesk.ZPi4Ctl";
+            return installed;
+        }
+        // Do not manufacture a partial !Boot on a data-only share.
+        bool internalBoot=Directory.Exists(Resolve(Resources,true));
+        string path=Resolve(internalBoot?Resources+"/"+Module:Module,false);
+        guest=internalBoot?"HostFS:$.!Boot.Resources.Pi4Boot.PiControl":"HostFS:$.PiControl";
         if (!File.Exists(path)) Util.Atomic(path,bytes,false);
         else if (Util.Hash(Util.ReadSmall(path,65536))!=Util.Hash(bytes))
-            throw new IOException("A different PiControl,ffa already exists in HostFS. Move it aside before using Control Bridge.");
+            throw new IOException("A different module already exists at "+guest+". Move it aside before using Control Bridge.");
         return path;
     }
 }

@@ -32,10 +32,10 @@ internal static class Shortcut {
         void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
     }
     public static bool Valid(string id) {
-        return Regex.IsMatch(id??"",@"\A(?:530|531|[a-f0-9]{16})\z");
+        return Regex.IsMatch(id??"",@"\A(?:530|531|hostfs|[a-f0-9]{16})\z");
     }
     public static void Create(string destination,Profile profile) {
-        if (!Valid(profile.Id)) throw new ArgumentException("Unknown ROM identifier.");
+        if (!Valid(profile.Key)) throw new ArgumentException("Unknown ROM identifier.");
         string path=Path.GetFullPath(destination);
         if (!path.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase) || File.Exists(path))
             throw new IOException("Choose a new .lnk file for this shortcut.");
@@ -46,7 +46,7 @@ internal static class Shortcut {
         try {
             link.SetPath(exe);
             link.SetWorkingDirectory(Path.GetDirectoryName(exe));
-            link.SetArguments("/start "+profile.Id);
+            link.SetArguments("/start "+profile.Key);
             link.SetIconLocation(exe,0);
             link.SetDescription("Start Pi 4 with "+profile.Title);
             ((IPersistFile)link).Save(temporary,true);

@@ -130,6 +130,13 @@ $csc="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 Check the guest copy and the printed digest. Time stamps change the checksum on a fresh preparation. Install the verified `Lab.qcow2` under `Persistent-kit\Pi4-Studio-lab.qcow2` in a new installation and set the corresponding digest in `studio\Lab.cs` before rebuilding the launcher. Keep these local overlays and their backing files private.
 
+### Internal module layout for new desktop SD images
+
+Follow [the boot preparation guide](../boot/README.md) when converting a
+copy of the 0.1.4 desktop template. Keep the original release inputs and
+the separate offline lab image intact. Use `!Boot.Resources.Pi4Boot` for
+subsequent module updates on the converted desktop image.
+
 ### Windows 0.1.4 release
 
 The Windows x64 update replaces only the engine. The launcher, bridge,
