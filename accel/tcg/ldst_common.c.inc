@@ -79,60 +79,126 @@ Int128 helper_ld_i128(CPUArchState *env, uint64_t addr, uint32_t oi)
  * Store helpers for tcg-ldst.h
  */
 
-void helper_stb_mmu(CPUArchState *env, uint64_t addr, uint32_t val,
-                    MemOpIdx oi, uintptr_t ra)
-{
-    tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_8);
+/* Keep TLB refill, exception and hint setup off the hot path. Split
+ * the helpers by width so both paths retain constant-size accesses. */
 #ifdef TCG_MIXED_PAGE_WRITES
+static void __attribute__((noinline))
+mixed_stb_miss(CPUArchState *env, uint64_t addr, uint32_t val,
+               MemOpIdx oi, uintptr_t retaddr)
+{
     void *host = mixed_store_host(env_cpu(env), addr, oi, 0);
     if (host) {
         *(uint8_t *)host = val;
         return;
     }
-#endif
-    do_st1_mmu(env_cpu(env), addr, val, oi, ra);
+    do_st1_mmu(env_cpu(env), addr, val, oi, retaddr);
 }
+#endif
+
+void helper_stb_mmu(CPUArchState *env, uint64_t addr, uint32_t val,
+                    MemOpIdx oi, uintptr_t retaddr)
+{
+    tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_8);
+#ifdef TCG_MIXED_PAGE_WRITES
+    void *host = mixed_store_repeat(env_cpu(env), addr, oi, 0);
+    if (likely(host != NULL)) {
+        *(uint8_t *)host = val;
+        return;
+    }
+    mixed_stb_miss(env, addr, val, oi, retaddr);
+#else
+    do_st1_mmu(env_cpu(env), addr, val, oi, retaddr);
+#endif
+}
+
+#ifdef TCG_MIXED_PAGE_WRITES
+static void __attribute__((noinline))
+mixed_stw_miss(CPUArchState *env, uint64_t addr, uint32_t val,
+               MemOpIdx oi, uintptr_t retaddr)
+{
+    void *host = mixed_store_host(env_cpu(env), addr, oi, 1);
+    if (host) {
+        store_atomic2(host, val);
+        return;
+    }
+    do_st2_mmu(env_cpu(env), addr, val, oi, retaddr);
+}
+#endif
 
 void helper_stw_mmu(CPUArchState *env, uint64_t addr, uint32_t val,
                     MemOpIdx oi, uintptr_t retaddr)
 {
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_16);
 #ifdef TCG_MIXED_PAGE_WRITES
-    void *host = mixed_store_host(env_cpu(env), addr, oi, 1);
-    if (host) {
+    void *host = mixed_store_repeat(env_cpu(env), addr, oi, 1);
+    if (likely(host != NULL)) {
         store_atomic2(host, val);
         return;
     }
-#endif
+    mixed_stw_miss(env, addr, val, oi, retaddr);
+#else
     do_st2_mmu(env_cpu(env), addr, val, oi, retaddr);
+#endif
 }
+
+#ifdef TCG_MIXED_PAGE_WRITES
+static void __attribute__((noinline))
+mixed_stl_miss(CPUArchState *env, uint64_t addr, uint32_t val,
+               MemOpIdx oi, uintptr_t retaddr)
+{
+    void *host = mixed_store_host(env_cpu(env), addr, oi, 2);
+    if (host) {
+        store_atomic4(host, val);
+        return;
+    }
+    do_st4_mmu(env_cpu(env), addr, val, oi, retaddr);
+}
+#endif
 
 void helper_stl_mmu(CPUArchState *env, uint64_t addr, uint32_t val,
                     MemOpIdx oi, uintptr_t retaddr)
 {
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_32);
 #ifdef TCG_MIXED_PAGE_WRITES
-    void *host = mixed_store_host(env_cpu(env), addr, oi, 2);
-    if (host) {
+    void *host = mixed_store_repeat(env_cpu(env), addr, oi, 2);
+    if (likely(host != NULL)) {
         store_atomic4(host, val);
         return;
     }
-#endif
+    mixed_stl_miss(env, addr, val, oi, retaddr);
+#else
     do_st4_mmu(env_cpu(env), addr, val, oi, retaddr);
+#endif
 }
+
+#ifdef TCG_MIXED_PAGE_WRITES
+static void __attribute__((noinline))
+mixed_stq_miss(CPUArchState *env, uint64_t addr, uint64_t val,
+               MemOpIdx oi, uintptr_t retaddr)
+{
+    void *host = mixed_store_host(env_cpu(env), addr, oi, 3);
+    if (host) {
+        store_atomic8(host, val);
+        return;
+    }
+    do_st8_mmu(env_cpu(env), addr, val, oi, retaddr);
+}
+#endif
 
 void helper_stq_mmu(CPUArchState *env, uint64_t addr, uint64_t val,
                     MemOpIdx oi, uintptr_t retaddr)
 {
     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_64);
 #ifdef TCG_MIXED_PAGE_WRITES
-    void *host = mixed_store_host(env_cpu(env), addr, oi, 3);
-    if (host) {
+    void *host = mixed_store_repeat(env_cpu(env), addr, oi, 3);
+    if (likely(host != NULL)) {
         store_atomic8(host, val);
         return;
     }
-#endif
+    mixed_stq_miss(env, addr, val, oi, retaddr);
+#else
     do_st8_mmu(env_cpu(env), addr, val, oi, retaddr);
+#endif
 }
 
 void helper_st16_mmu(CPUArchState *env, uint64_t addr, Int128 val,

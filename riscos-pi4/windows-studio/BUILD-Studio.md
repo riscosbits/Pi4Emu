@@ -9,7 +9,7 @@ In a MinGW64 shell, configure the build as follows.
 ```bash
 KIT="$PWD/riscos-pi4/windows-studio"
 mkdir build-pi4-studio && cd build-pi4-studio
-../configure --target-list=aarch64-softmmu --enable-plugins \
+../configure --target-list=aarch64-softmmu --enable-plugins --disable-vvfat \
   --disable-werror --disable-gtk --disable-sdl --disable-vnc \
   --disable-docs --disable-guest-agent --enable-capstone \
   --disable-spice --enable-slirp --enable-dx11 --enable-fdt=internal \

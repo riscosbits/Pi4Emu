@@ -24,7 +24,7 @@ build=build-pi4-linux
 mkdir -p "$build"
 cd "$build"
 if [[ ! -f build.ninja ]]; then
-    ../configure --target-list=aarch64-softmmu --without-default-features \
+    ../configure --target-list=aarch64-softmmu --without-default-features --disable-vvfat \
         --without-default-devices --with-devices-aarch64=pi4 --enable-tcg \
         --enable-system --enable-fdt=system --enable-pixman --enable-sdl \
         --enable-plugins --disable-werror --disable-debug-info --audio-drv-list=sdl \

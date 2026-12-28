@@ -28,8 +28,8 @@ def sync_dir(path):
         os.close(fd)
 
 
-def snapshots(root):
-    store = root/'Backups'
+def snapshots(root, boot='sdfs'):
+    store = root/('HostFS-Backups' if boot == 'hostfs' else 'Backups')
     if store.is_symlink() or not store.is_dir():
         return []
     return sorted((p.name for p in store.iterdir()
@@ -37,14 +37,14 @@ def snapshots(root):
                    and (p/LAYER).is_file() and (p/'SHA256SUMS').is_file()), reverse=True)
 
 
-def validate(root):
+def validate(root, boot):
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise ValueError('Use a private instance directory owned by you (mode 700).')
-    for path in [root/LAYER, root/'Backups']:
+    for path in [root/pi4.layer(boot), root/('HostFS-Backups' if boot == 'hostfs' else 'Backups')]:
         if path.is_symlink():
             raise ValueError(f'Refusing a symbolic link at {path}.')
-    if not (root/LAYER).is_file() or not (root/'card.img').is_file():
-        raise ValueError('This desktop needs sd.qcow2 and its original card.img.')
+    if not (root/pi4.layer(boot)).is_file() or not (root/'card.img').is_file():
+        raise ValueError('This desktop needs the selected SD layer and its original card.img.')
 
 
 def copy_checked(src, dst, expected=None):
@@ -71,15 +71,15 @@ def copy_checked(src, dst, expected=None):
     return result
 
 
-def snapshot_locked(root, base, reason):
-    store = root/'Backups'
+def snapshot_locked(root, base, reason, boot):
+    store = root/('HostFS-Backups' if boot == 'hostfs' else 'Backups')
     store.mkdir(mode=0o700, exist_ok=True)
     stamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
     dest = store/f'{stamp}_{reason}_{secrets.token_hex(4)}'
     with tempfile.TemporaryDirectory(dir=store) as tmp:
         stage = Path(tmp)/'new'
         stage.mkdir(mode=0o700)
-        checksum = copy_checked(root/LAYER, stage/LAYER)
+        checksum = copy_checked(root/pi4.layer(boot), stage/LAYER)
         with (stage/'SHA256SUMS').open('x', encoding='ascii') as out:
             out.write(f'{checksum}  {LAYER}\n{base}  ../../card.img\n')
             out.flush()
@@ -91,18 +91,18 @@ def snapshot_locked(root, base, reason):
     return dest
 
 
-def backup(root):
-    validate(root)
+def backup(root, boot='sdfs'):
+    validate(root, boot)
     with pi4.acquire(root):
-        return snapshot_locked(root, digest(root/'card.img'), 'manual')
+        return snapshot_locked(root, digest(root/'card.img'), 'manual', boot)
 
 
-def restore(root, name):
-    validate(root)
+def restore(root, name, boot='sdfs'):
+    validate(root, boot)
     with pi4.acquire(root):
-        if name not in snapshots(root):
+        if name not in snapshots(root, boot):
             raise ValueError('Choose a backup from this desktop.')
-        src = root/'Backups'/name
+        src = root/('HostFS-Backups' if boot == 'hostfs' else 'Backups')/name
         manifest = src/'SHA256SUMS'
         if manifest.is_symlink() or manifest.stat().st_size > 256:
             raise ValueError('Invalid backup checksums.')
@@ -116,7 +116,7 @@ def restore(root, name):
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             candidate = Path(tmp)/LAYER
             copy_checked(src/LAYER, candidate, layer)
-            safety = snapshot_locked(root, base, 'before-restore')
-            os.replace(candidate, root/LAYER)
+            safety = snapshot_locked(root, base, 'before-restore', boot)
+            os.replace(candidate, root/pi4.layer(boot))
             sync_dir(root)
         return safety

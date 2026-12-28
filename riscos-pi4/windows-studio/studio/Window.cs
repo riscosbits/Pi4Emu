@@ -35,6 +35,45 @@ internal sealed class Window : PanelForm {
     int nextCommand,recall;
     Bridge bridge;
     Qmp guest;
+    UsbDrives usb;
+    CheckBox sticks;
+    Label usbInfo;
+    const string UsbHelp="Removable FAT32 sticks connect read/write. Changes affect the real stick. Choose Dismount in RISC OS and wait for Windows to finish ejecting.";
+    NotifyIcon usbNotice;
+    void UsbNotice(string message) {
+        if(IsDisposed || Disposing) return;
+        if(InvokeRequired) {
+            try {BeginInvoke((Action<string>)UsbNotice,message);}
+            catch(InvalidOperationException) {}
+            return;
+        }
+        if(usb==null) return;
+        if(usbNotice==null) usbNotice=new NotifyIcon{Icon=Icon,Text="Pi4Emu USB",Visible=true};
+        usbNotice.ShowBalloonTip(5000,"Pi4Emu USB",message,ToolTipIcon.Info);
+    }
+    void UsbWarning(string message) {
+        if(IsDisposed || Disposing) return;
+        if(InvokeRequired) {
+            try {BeginInvoke((Action<string>)UsbWarning,message);}
+            catch(InvalidOperationException) {}
+            return;
+        }
+        WindowState=FormWindowState.Normal;Warn(message);
+    }
+    protected override void WndProc(ref Message message) {
+        base.WndProc(ref message);
+        if (message.Msg==0x219 && usb!=null) usb.Wake(); // WM_DEVICECHANGE
+    }
+    void UsbStatus(string text) {
+        if (IsDisposed || Disposing) return;
+        if (InvokeRequired) {
+            try { BeginInvoke((Action<string>)UsbStatus,text); }
+            catch (InvalidOperationException) {}
+            return;
+        }
+        if (usb==null) return;
+        usbInfo.Text=text;
+    }
     readonly System.Windows.Forms.Timer poll=new System.Windows.Forms.Timer{Interval=2400};
     bool checking;
     Label live;
@@ -266,17 +305,20 @@ internal sealed class Window : PanelForm {
         LabelAt(p,"Base SD image",28,241,174,34,11,true);
         idleOnly.Add(ActionAt(p,"Locate card.img…",211,240,179,delegate {LocateBase();}));
         idleOnly.Add(ActionAt(p,Profile.Portable?"Use default":"Use original",400,240,143,delegate {SelectBase("");}));
-        baseLabel=Note(p,"",28,282,542,30);
+        baseLabel=Note(p,"",28,279,548,24);
         baseLabel.AutoEllipsis=true;
-        Area(p,Pale,28,320,548,2);
-        LabelAt(p,"Diagnostics",28,327,545,28,11,true);
-        capacity=Note(p,"",28,357,545,57);
-        ActionAt(p,"Startup log",28,430,135,delegate {OpenLocal(Util.Here("State",LogName));});
-        ActionAt(p,"Display log",175,430,131,delegate {OpenLocal(Util.Here("Pi4-Studio","dx11-debug.txt"));});
-        ActionAt(p,"Settings folder",318,430,158,delegate {OpenLocal(Util.Here("State"));});
+        sticks=Option(p,"Do not autoconnect USB drives",28,314,548);
+        idleOnly.Add(sticks);
+        usbInfo=Note(p,UsbHelp,28,350,548,40);
+        usbInfo.AutoEllipsis=true;
+        Area(p,Pale,28,394,548,2);
+        capacity=Note(p,"",28,400,548,40);
+        ActionAt(p,"Startup log",28,444,135,delegate {OpenLocal(Util.Here("State",LogName));});
+        ActionAt(p,"Display log",175,444,131,delegate {OpenLocal(Util.Here("Pi4-Studio","dx11-debug.txt"));});
+        ActionAt(p,"Settings folder",318,444,158,delegate {OpenLocal(Util.Here("State"));});
     }
     void Capacity() {
-        capacity.Text=String.Format("Windows can currently commit {0:F1} GB. Allow space for the emulator as well as guest RAM. The display log records active redraws and input.",Machine.Available());
+        capacity.Text=String.Format("Windows can commit {0:F1} GB. Allow space for the emulator and guest RAM.",Machine.Available());
     }
     void LoadRom(string id) {
         List<string> skipped=new List<string>();
@@ -330,7 +372,8 @@ internal sealed class Window : PanelForm {
         sound.Checked=s.Sound;network.Checked=s.Network;control.Checked=s.Bridge;
         RefreshDns();
         redraw.Checked=s.FullCopy;relative.Checked=s.RelativePC;
-        fileRam.Checked=s.FileRam;
+        fileRam.Checked=s.FileRam;sticks.Checked=s.NoUsbAutoConnect;
+        usbInfo.Text=UsbHelp;
         summary.Text=p.Title;
         string card=p.Card.StartsWith(Util.Home,StringComparison.OrdinalIgnoreCase)?p.Card.Substring(Util.Home.Length):p.Card;
         string share=p.Share.StartsWith(Util.Home,StringComparison.OrdinalIgnoreCase)?p.Share.Substring(Util.Home.Length):p.Share;
@@ -342,7 +385,7 @@ internal sealed class Window : PanelForm {
             Refresh=refresh.SelectedIndex==0?60:30,Mode=Settings.Sizes[mode.SelectedIndex],
             Colours=new[]{"Auto","Normal","Swap"}[order.SelectedIndex],Sound=sound.Checked,
             DnsMode=new[]{"Auto","Manual","SD"}[dnsMode.SelectedIndex],DnsAddress=dnsAddress.Text.Trim(),
-            Network=network.Checked,Bridge=control.Checked,RelativePC=relative.Checked,FullCopy=redraw.Checked,FileRam=fileRam.Checked,
+            Network=network.Checked,Bridge=control.Checked,RelativePC=relative.Checked,FullCopy=redraw.Checked,FileRam=fileRam.Checked,NoUsbAutoConnect=sticks.Checked,
             BaseImage=baseImage };
     }
     void SetState(string text) {
@@ -376,6 +419,7 @@ internal sealed class Window : PanelForm {
         bool idle=!running && !busy;
         foreach(Control c in idleOnly) c.Enabled=idle;
         save.Enabled=idle;launch.Enabled=idle;
+
         launch.Text=running?"Running":busy?"Please wait":"Start Pi 4";
         if (bridgeInfo==null) return;
         command.Enabled=run.Enabled=install.Enabled=connect.Enabled=bridge!=null && running && !executing;
@@ -563,6 +607,7 @@ internal sealed class Window : PanelForm {
         SetState(Profile.Portable || !String.IsNullOrEmpty(s.BaseImage)?"Checking the base card and starting RISC OS…":"Starting RISC OS…");
         try {
             List<string> args=await Task.Run(()=>Machine.Arguments(p,s,false));
+            if(!s.NoUsbAutoConnect) new Share(p.Share).PrepareUsbTask(p.HostBoot);
             saved.Save(p.HostBoot);
             Qmp machine=await Task.Run(()=>new Qmp(Machine.Exe,args,s.FullCopy,Util.Here("State",LogName)));
             using (machine) {
@@ -579,17 +624,30 @@ internal sealed class Window : PanelForm {
                 UpdateState();
                 SetState("Running  ·  "+s.Memory+" GB"+(s.FileRam?" temporary":"")+"  ·  "+s.Refresh+" Hz");
                 guest=machine;
+                if (!s.NoUsbAutoConnect) {
+                    usb=new UsbDrives(machine,Profile.BasePath(s),UsbStatus,UsbWarning,UsbNotice);
+                    usb.Start();
+                }
                 live.Text="Starting…";
                 poll.Start();
                 RefreshSession();
                 if (warning!=null) Warn("The Pi started without the bridge.\n"+warning);
                 else if (s.Bridge) { Navigate(2); Append("Session started. Wait for the RISC OS desktop."); }
                 else WindowState=FormWindowState.Minimized;
+                Task usbStopped=null;
                 try { await Task.Run(()=>machine.Wait()); }
                 finally {
                     poll.Stop();guest=null;live.Text="";
+                    if (usb!=null) {
+                        UsbDrives oldUsb=usb;
+                        usb=null;
+                        if(usbNotice!=null) {usbNotice.Dispose();usbNotice=null;}
+                        usbStopped=oldUsb.Stop();
+                        usbInfo.Text=UsbHelp;
+                    }
                     if (bridge!=null) bridge.Dispose(); bridge=null;
                 }
+                if (usbStopped!=null) await usbStopped;
                 if (machine.ExitCode!=0) throw new IOException("Emulator exited with code "+machine.ExitCode+".\n"+machine.LastErrors);
                 SetState("Session ended");
             }

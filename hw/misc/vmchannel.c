@@ -33,6 +33,12 @@
 #include <utime.h>
 #ifndef _WIN32
 #include <sys/statvfs.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#include <poll.h>
+#include <sys/socket.h>
+#endif
 #include <sys/xattr.h>
 #endif
 
@@ -688,6 +694,9 @@ static bool within_root(const char *path, const char *root)
 
     if (rootreal) {
         size_t rl = strlen(rootreal);
+        while (rl > 1 && rootreal[rl - 1] == G_DIR_SEPARATOR) {
+            rootreal[--rl] = 0;
+        }
 
         for (;;) {
             char *real = vmch_realpath(cur);
@@ -704,7 +713,14 @@ static bool within_root(const char *path, const char *root)
             if (!slash || slash == cur) {
                 break;              /* nothing left to check: refuse */
             }
-            *slash = '\0';
+            if (slash == cur + 2 && cur[1] == ':') {
+                if (!slash[1]) {
+                    break;
+                }
+                slash[1] = 0;
+            } else {
+                *slash = 0;
+            }
         }
     }
     g_free(rootreal);
@@ -712,7 +728,420 @@ static bool within_root(const char *path, const char *root)
     return ok;
 }
 
-static char *host_path(VMChannelState *s, const char *guest, uint32_t *rc)
+/* The Pi has one VMChannel. The launcher grants named, removable FAT32
+ * volumes individually through QMP. Guest requests never supply host paths. */
+typedef struct PiUsb {
+    char root[512], guid[64], name[48];
+    uint32_t serial;
+    bool write;
+#ifdef __linux__
+    int dirfd;
+#endif
+} PiUsb;
+static PiUsb pi_usb[4];
+/* Only an explicit guest dismount requests removal from Windows. A missing
+ * slot, reset, lost connection or launcher shutdown is never an eject. */
+static bool pi_usb_eject[4];
+static PiUsb *pi_usb_handles[VMCH_MAX_OPEN];
+static bool pi_usb_enabled;
+
+#if defined(_WIN32) || defined(__linux__)
+static bool pi_usb_get_enabled(Object *obj, Error **errp)
+{
+    return pi_usb_enabled;
+}
+
+static void pi_usb_set_enabled(Object *obj, bool value, Error **errp)
+{
+    if (DEVICE(obj)->realized) {
+        error_setg(errp, "Set USB mode before guest startup");
+        return;
+    }
+    pi_usb_enabled = value;
+}
+
+#ifdef _WIN32
+static bool pi_usb_present(const PiUsb *u)
+{
+    char guid[64], fs[32];
+    DWORD serial;
+
+    return u->root[0] && GetDriveTypeA(u->root) == DRIVE_REMOVABLE &&
+        GetVolumeNameForVolumeMountPointA(u->root, guid, sizeof(guid)) &&
+        !g_ascii_strcasecmp(guid, u->guid) &&
+        GetVolumeInformationA(u->root, NULL, 0, &serial, NULL, NULL,
+                              fs, sizeof(fs)) &&
+        serial == u->serial && !g_ascii_strcasecmp(fs, "FAT32");
+}
+
+#else
+/* A pinned mount cannot silently turn into the directory underneath it.
+ * Validate its mount ID once, before accepting the grant. Some Linux user
+ * emulators set STATX_MNT_ID but return a zero ID. fdinfo reports the same
+ * kernel ID as /proc/self/mountinfo even in those environments. */
+static bool pi_usb_mount_matches(const PiUsb *u)
+{
+    struct statx st;
+    char path[64];
+    g_autofree char *text = NULL;
+    const char *line;
+
+    if (u->dirfd < 0 || !u->serial) {
+        return false;
+    }
+    if (statx(u->dirfd, "", AT_EMPTY_PATH, STATX_MNT_ID, &st) == 0 &&
+        (st.stx_mask & STATX_MNT_ID) && st.stx_mnt_id) {
+        return st.stx_mnt_id == u->serial;
+    }
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", u->dirfd);
+    if (!g_file_get_contents(path, &text, NULL, NULL)) {
+        return false;
+    }
+    line = strstr(text, "\nmnt_id:");
+    return line && g_ascii_strtoull(line + 8, NULL, 10) == u->serial;
+}
+
+static bool pi_usb_present(const PiUsb *u)
+{
+    struct statx st;
+    struct statfs fs;
+    char dev[48];
+    /* WSL's explicitly selected DrvFS mount has a 9p superblock. Only the
+     * named, verified mount may use this path. Never accept generic 9p. */
+    const char *drvfs = g_getenv("PI4_WSL_USB");
+    bool windows = u->guid[0] == 'W';
+
+    if (!u->root[0] || u->dirfd < 0 ||
+        fstatfs(u->dirfd, &fs) != 0 ||
+        fs.f_type != (windows ? V9FS_MAGIC : MSDOS_SUPER_MAGIC) ||
+        statx(u->dirfd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &st) != 0) {
+        return false;
+    }
+    snprintf(dev, sizeof(dev), "%u:%u", st.stx_dev_major, st.stx_dev_minor);
+    if (windows) {
+        struct statx check;
+        return drvfs && g_getenv("WSL_INTEROP") &&
+               !strcmp(dev, u->guid + 1) &&
+               !statx(AT_FDCWD, drvfs, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, &check) &&
+               check.stx_dev_major == st.stx_dev_major &&
+               check.stx_dev_minor == st.stx_dev_minor && check.stx_ino == st.stx_ino;
+    }
+    return !strcmp(dev, u->guid);
+}
+#endif
+
+static bool pi_usb_busy(VMChannelState *s, PiUsb *u)
+{
+    for (int i = 0; i < VMCH_MAX_OPEN; i++) {
+        if (pi_usb_handles[i] == u && s->fds[i] >= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static char *pi_usb_mask(Object *obj, Error **errp)
+{
+    char result[5] = {0};
+    int count = 0;
+    for (int i = 0; i < 4; i++) {
+        if (pi_usb[i].root[0]) {
+            result[count++] = '0' + i;
+        } else if (pi_usb_eject[i]) {
+            result[count++] = 'A' + i;
+        }
+    }
+    return g_strdup(result);
+}
+
+static void pi_usb_connect(Object *obj, const char *value, Error **errp)
+{
+    VMChannelState *s = VMCHANNEL(obj);
+    g_auto(GStrv) p = g_strsplit(value, "|", -1);
+    PiUsb next = {0}, *slot;
+    unsigned n = g_strv_length(p);
+    if (!pi_usb_enabled) {
+        error_setg(errp, "Direct USB is disabled");
+        return;
+    }
+    if ((n != 1 && n != 6) || strlen(p[0]) != 1 ||
+        p[0][0] < '0' || p[0][0] > '3') {
+        error_setg(errp, "Invalid USB slot");
+        return;
+    }
+    slot = &pi_usb[p[0][0] - '0'];
+    if (pi_usb_busy(s, slot) && pi_usb_present(slot)) {
+        error_setg(errp, "Close open USB files in RISC OS first");
+        return;
+    }
+    if (n == 6) {
+        if (
+#ifdef _WIN32
+            strlen(p[1]) != 3 || !g_ascii_isalpha(p[1][0]) ||
+            strcmp(p[1] + 1, ":\\") || strlen(p[2]) != 49 ||
+            !g_str_has_prefix(p[2], "\\\\?\\Volume{") ||
+#else
+            p[1][0] != '/' || !p[2][0] || strlen(p[2]) >= sizeof(next.guid) ||
+#endif
+            !p[4][0] || strlen(p[4]) >= sizeof(next.name) ||
+            strspn(p[4], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") != strlen(p[4]) ||
+            (strcmp(p[5], "ro") && strcmp(p[5], "rw"))) {
+            error_setg(errp, "Invalid USB grant");
+            return;
+        }
+#ifdef _WIN32
+        pstrcpy(next.root, sizeof(next.root), p[1]);
+#else
+        next.dirfd = open(p[1], O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        snprintf(next.root, sizeof(next.root), "/proc/self/fd/%d", next.dirfd);
+#endif
+        pstrcpy(next.guid, sizeof(next.guid), p[2]);
+        pstrcpy(next.name, sizeof(next.name), p[4]);
+        next.serial = g_ascii_strtoull(p[3], NULL, 10);
+        next.write = !strcmp(p[5], "rw");
+        if (!pi_usb_present(&next)
+#ifdef __linux__
+            || !pi_usb_mount_matches(&next)
+#endif
+            ) {
+#ifdef __linux__
+            if (next.dirfd >= 0) {
+                close(next.dirfd);
+            }
+#endif
+            error_setg(errp, "The removable FAT32 drive changed");
+            return;
+        }
+    }
+#ifdef __linux__
+    if (slot->root[0]) {
+        close(slot->dirfd);
+    }
+#endif
+    pi_usb_eject[slot - pi_usb] = false;
+    *slot = next;
+}
+
+#ifdef _WIN32
+static uint32_t pi_usb_type(const char *path, uint32_t fallback, const PiUsb *media)
+{
+    g_autofree gunichar2 *w = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    FILETIME local;
+    WORD date, time;
+    if (w && GetFileAttributesExW(w, GetFileExInfoStandard, &attr) &&
+        FileTimeToLocalFileTime(&attr.ftCreationTime, &local) &&
+        FileTimeToDosDateTime(&local, &date, &time) &&
+        date == 0xfe21 && !(time & 0x8610)) {
+        return ((time >> 11) << 8) | (((time >> 5) & 15) << 4) | (time & 15);
+    }
+    return fallback;
+}
+
+static bool pi_usb_set_type(const char *path, uint32_t type)
+{
+    g_autofree gunichar2 *w = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    FILETIME local, utc;
+    HANDLE h;
+    bool ok;
+    WORD time = ((type >> 8) << 11) | ((type & 0xf0) << 1) | (type & 15);
+    if (type > 0xfff || pi_usb_type(path, UINT32_MAX, NULL) == type) {
+        return true;
+    }
+    if (!w || !DosDateTimeToFileTime(0xfe21, time, &local) ||
+        !LocalFileTimeToFileTime(&local, &utc)) {
+        return false;
+    }
+    h = CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                    FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    ok = SetFileTime(h, &utc, NULL, NULL);
+    CloseHandle(h);
+    return ok && pi_usb_type(path, UINT32_MAX, NULL) == type;
+}
+#else
+/* WSL's 9p mount has no STATX_BTIME. Only the explicitly selected Windows
+ * drive has a private metadata socket. Never block the guest on a lost peer. */
+static uint32_t pi_usb_wsl_type(const char *path, uint32_t fallback,
+                                const PiUsb *media)
+{
+    const char *setting = g_getenv("PI4_WSL_TYPE_FD");
+    static bool failed;
+    g_autofree char *encoded = NULL;
+    g_autofree char *request = NULL;
+    char reply[6] = {0};
+    size_t offset = strlen(media->root), used = 0;
+    struct pollfd pollfd = { .events = POLLIN };
+
+    if (failed || !setting || !g_str_has_prefix(path, media->root) ||
+        path[offset] != '/' ||
+        qemu_strtoi(setting, NULL, 10, &pollfd.fd) || pollfd.fd < 3) {
+        return fallback;
+    }
+    encoded = g_base64_encode((const guchar *)path + offset + 1,
+                              strlen(path + offset + 1));
+    request = g_strconcat(encoded, "\n", NULL);
+    if (send(pollfd.fd, request, strlen(request), MSG_NOSIGNAL | MSG_DONTWAIT)
+        != (ssize_t)strlen(request)) {
+        failed = true;
+        return fallback;
+    }
+    while (used < 5 && poll(&pollfd, 1, 1000) > 0) {
+        ssize_t n = recv(pollfd.fd, reply + used, 5 - used, MSG_DONTWAIT);
+        if (n <= 0) {
+            break;
+        }
+        used += n;
+        if (reply[used - 1] == '\n') {
+            if (g_ascii_isxdigit(reply[0]) && g_ascii_isxdigit(reply[1]) &&
+                g_ascii_isxdigit(reply[2])) {
+                reply[3] = 0;
+                return g_ascii_strtoull(reply, NULL, 16);
+            }
+            return fallback;
+        }
+    }
+    failed = true;
+    return fallback;
+}
+
+/* Read the Fat32FS creation-date encoding where vfat exposes birth time.
+ * Explicit HostFS suffixes take precedence. Linux cannot set birth time
+ * via utimensat, so writes use HostFS's reversible ,xxx type convention. */
+static uint32_t pi_usb_type(const char *path, uint32_t fallback, const PiUsb *media)
+{
+    struct statx st;
+    struct tm t;
+    time_t created;
+    const char *comma = strrchr(path, ',');
+    if (comma && strlen(comma) == 4 && g_ascii_isxdigit(comma[1]) &&
+        g_ascii_isxdigit(comma[2]) && g_ascii_isxdigit(comma[3])) {
+        return fallback;
+    }
+    if (media && media->guid[0] == 'W') {
+        return pi_usb_wsl_type(path, fallback, media);
+    }
+    if (statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, STATX_BTIME, &st) ||
+        !(st.stx_mask & STATX_BTIME)) {
+        return fallback;
+    }
+    created = st.stx_btime.tv_sec;
+    if (localtime_r(&created, &t) && t.tm_year == 207 && !t.tm_mon &&
+        t.tm_mday == 1 && t.tm_hour < 16 && t.tm_min < 16 && t.tm_sec < 32) {
+        return (t.tm_hour << 8) | (t.tm_min << 4) | (t.tm_sec / 2);
+    }
+    return fallback;
+}
+static bool pi_usb_set_type(const char *path, uint32_t type) { return false; }
+#endif
+#else
+static bool pi_usb_present(const PiUsb *u) { return false; }
+static bool pi_usb_busy(VMChannelState *s, PiUsb *u) { return false; }
+static uint32_t pi_usb_type(const char *path, uint32_t fallback, const PiUsb *media) { return fallback; }
+static bool pi_usb_set_type(const char *path, uint32_t type) { return false; }
+#endif
+
+static bool pi_usb_dos_stamp(PiUsb *media)
+{
+#ifdef _WIN32
+    return media != NULL;
+#else
+    return false;
+#endif
+}
+
+static const char *pi_usb_tail(const char *guest)
+{
+    if (!pi_usb_enabled) {
+        return NULL;
+    }
+#if defined(_WIN32) || defined(__linux__)
+    if (*guest == ':') {
+        guest = strchr(guest, '.');
+        if (!guest) {
+            return NULL;
+        }
+        guest++;
+    }
+    if (!g_ascii_strncasecmp(guest, "$.Pi4USB", 8) &&
+        (!guest[8] || guest[8] == '.')) {
+        return guest + 8;
+    }
+#endif
+    return NULL;
+}
+
+static bool pi_usb_index(const char *guest)
+{
+    const char *name = pi_usb_tail(guest);
+    return name && !*name;
+}
+
+/* Only the virtual index answers these unlisted status queries. A normal
+ * HostFS directory (USB off, older emulator) must not become a drive icon.
+ * The underscore is reserved, as it is never part of a mount alias. */
+static bool pi_usb_status(const char *tail, uint8_t *resp)
+{
+    uint32_t mode = 0;
+    if (!tail || g_ascii_strncasecmp(tail, ".Status_", 8)) {
+        return false;
+    }
+    tail += 8;
+    if (*tail) {
+        for (unsigned i = 0; i < G_N_ELEMENTS(pi_usb); i++) {
+            PiUsb *u = &pi_usb[i];
+            if (u->root[0] && !g_ascii_strcasecmp(tail, u->name)) {
+                mode = u->write ? 2 : 1;
+                break;
+            }
+        }
+        if (!mode) {
+            return false;
+        }
+    }
+    stl_le_p(resp + 4, 0xffd);
+    stl_le_p(resp + 8, 1);
+    stl_le_p(resp + 20, 0x34555342); /* Pi4USB protocol signature */
+    stl_le_p(resp + 24, mode);
+    return true;
+}
+
+static bool pi_usb_skip(const char *name)
+{
+    return !g_ascii_strcasecmp(name, "System Volume Information") ||
+           !g_ascii_strcasecmp(name, "$RECYCLE.BIN") ||
+           !g_ascii_strncasecmp(name, "Pi4Emu-Undo-", 12);
+}
+
+static void pi_usb_list(hwaddr base)
+{
+    uint32_t start = ld32(base + VMCH_HDR_HANDLE), count = 0;
+    uint8_t entry[VMCH_CAT_ENTRY];
+    for (unsigned i = 0; i < G_N_ELEMENTS(pi_usb); i++) {
+        PiUsb *u = &pi_usb[i];
+        if (!u->root[0]) {
+            continue;
+        }
+        if (start) {
+            start--;
+            continue;
+        }
+        memset(entry, 0, sizeof(entry));
+        stl_le_p(entry + 8, VMCH_TYPE_DIR);
+        stl_le_p(entry + 16, u->write ? 3 : 1);
+        pstrcpy((char *)entry + 20, VMCH_MAX_NAME, u->name);
+        block_write(base + VMCH_HDR_SIZE + count * VMCH_CAT_ENTRY, entry, sizeof(entry));
+        count++;
+    }
+    st32(base + VMCH_HDR_HANDLE, 0);
+    st32(base + VMCH_HDR_ARG, count);
+    st32(base + VMCH_HDR_ARGLEN, count * VMCH_CAT_ENTRY);
+}
+
+static char *host_path(VMChannelState *s, const char *guest, uint32_t *rc,
+                       PiUsb **media, bool writing, bool eject)
 {
     size_t len = strlen(guest);
     char *cur;
@@ -749,8 +1178,53 @@ static char *host_path(VMChannelState *s, const char *guest, uint32_t *rc)
         return NULL;
     }
 
-    cur = g_strdup(s->root);
+    const char *root = s->root;
+    const char *tail = pi_usb_tail(guest);
+    *media = NULL;
     c = guest + 1;
+    if (tail) {
+        const char *name = tail + (*tail == '.');
+        size_t part_len = strcspn(name, ".");
+        for (unsigned i = 0; i < G_N_ELEMENTS(pi_usb); i++) {
+            PiUsb *u = &pi_usb[i];
+            if (part_len && strlen(u->name) == part_len &&
+                !g_ascii_strncasecmp(u->name, name, part_len) && pi_usb_present(u)) {
+                *media = u;
+                break;
+            }
+        }
+        if (!*media) {
+            *rc = vmch_answer(VMCH_RC_NOTFOUND);
+            return NULL;
+        }
+        root = (*media)->root;
+        c = name + part_len;
+        while (*c == '.') {
+            c++;
+        }
+        if (eject && !*c) {
+            if (pi_usb_busy(s, *media)) {
+                *rc = vmch_answer(VMCH_RC_OPEN);
+            } else {
+#ifdef __linux__
+                if (syncfs((*media)->dirfd) != 0) {
+                    *rc = vmch_answer(VMCH_RC_IOERR);
+                    return NULL;
+                }
+                close((*media)->dirfd);
+#endif
+                pi_usb_eject[*media - pi_usb] = true;
+                memset(*media, 0, sizeof(**media));
+                *rc = vmch_answer(VMCH_RC_OK);
+            }
+            return NULL;
+        }
+        if (writing && (!(*media)->write || !*c)) {
+            *rc = vmch_answer(VMCH_RC_ACCESS);
+            return NULL;
+        }
+    }
+    cur = g_strdup(root);
     while (*c == '.') {
         c++;                            /* leading dots are separators */
     }
@@ -780,7 +1254,23 @@ static char *host_path(VMChannelState *s, const char *guest, uint32_t *rc)
          * resolve_leaf) escapes it, like any name the host could not hold,
          * so it is stored rather than turned away (issue #6). */
         comp = g_strndup(c, n);
+        if (*media && pi_usb_skip(comp)) {
+            g_free(cur);
+            g_free(comp);
+            *rc = vmch_answer(VMCH_RC_ACCESS);
+            return NULL;
+        }
         next = resolve_leaf(cur, comp);
+        if (*media) {
+            g_autofree char *leaf = g_path_get_basename(next);
+            if (pi_usb_skip(leaf) || !strcmp(leaf, ".") || !strcmp(leaf, "..")) {
+                g_free(next);
+                g_free(cur);
+                g_free(comp);
+                *rc = vmch_answer(VMCH_RC_ACCESS);
+                return NULL;
+            }
+        }
         g_free(comp);
         g_free(cur);
         cur = next;
@@ -801,7 +1291,7 @@ static char *host_path(VMChannelState *s, const char *guest, uint32_t *rc)
      * only security perimeter, so create, mkdir and rename must honour it
      * just as OPEN and OS_File 10 already did.
      */
-    if (!within_root(cur, s->root)) {
+    if (!within_root(cur, root)) {
         g_free(cur);
         *rc = vmch_answer(VMCH_RC_BADPATH);
         return NULL;
@@ -1369,6 +1859,7 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
     errno = 0;
     vmch_errno = 0;
     vmch_remapped = false;
+    PiUsb *media = NULL;
     uint32_t cmd = ld32(base + VMCH_HDR_CMD);
     uint32_t arglen = ld32(base + VMCH_HDR_ARGLEN);
     uint32_t rc = vmch_answer(VMCH_RC_OK);
@@ -1404,7 +1895,7 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
             rc = vmch_answer(VMCH_RC_BADPATH);
             break;
         }
-        hp = host_path(s, path, &rc);
+        hp = host_path(s, path, &rc, &media, flags & VMCH_OPEN_WRITE, false);
         if (!hp) {
             g_free(path);
             break;
@@ -1465,6 +1956,7 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
 
                 s->open_paths[h] = g_strdup(real ? real : hp);
                 s->open_write[h] = want_write;
+                pi_usb_handles[h] = media;
                 free(real);
                 /* handles are 1-based over the wire: 0 means "no file" to
                  * a RISC OS FSEntry_Open caller */
@@ -1502,7 +1994,21 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
         if (h < 0 || h >= VMCH_MAX_OPEN || s->fds[h] == -1) {
             rc = vmch_answer(VMCH_RC_ACCESS);
         } else {
-            close(s->fds[h]);
+            if (pi_usb_handles[h] && s->open_write[h]) {
+#ifdef _WIN32
+                if (_commit(s->fds[h]) != 0) {
+                    rc = vmch_answer(VMCH_RC_IOERR);
+                }
+#elif defined(__linux__)
+                if (fsync(s->fds[h]) != 0) {
+                    rc = vmch_answer(VMCH_RC_IOERR);
+                }
+#endif
+            }
+            if (close(s->fds[h]) != 0 && pi_usb_handles[h]) {
+                rc = vmch_answer(VMCH_RC_IOERR);
+            }
+            pi_usb_handles[h] = NULL;
             s->fds[h] = -1;
             g_free(s->open_paths[h]);       /* no longer open (issue #19) */
             s->open_paths[h] = NULL;
@@ -1577,7 +2083,21 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
             rc = vmch_answer(VMCH_RC_BADPATH);
             break;
         }
-        hp = host_path(s, path, &rc);
+        const char *tail = pi_usb_tail(path);
+        if (tail) {
+            memset(resp, 0, sizeof(resp));
+            if (!*tail || pi_usb_status(tail, resp)) {
+                if (!*tail) {
+                    stl_le_p(resp + 4, VMCH_TYPE_DIR);
+                    stl_le_p(resp + 8, 1);
+                }
+                block_write(base + VMCH_HDR_SIZE, resp, sizeof(resp));
+                st32(base + VMCH_HDR_ARGLEN, sizeof(resp));
+                g_free(path);
+                break;
+            }
+        }
+        hp = host_path(s, path, &rc, &media, false, false);
         if (!hp) {
             g_free(path);
             break;
@@ -1590,13 +2110,16 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
             uint64_t cs = date_cs_for(&st);
             uint32_t load, exec;
 
+            if (media && !S_ISDIR(st.st_mode)) {
+                type = pi_usb_type(hp, type, media);
+            }
             load_exec_for(type, cs, &load, &exec);
             stl_le_p(resp + 0, size);
             /* A directory is signalled out of band, not as filetype 0, so a
              * real type-&000 file is not read back as a directory (#13).
              * load/exec above still use the real type. */
             stl_le_p(resp + 4, S_ISDIR(st.st_mode) ? VMCH_TYPE_DIR : type);
-            stl_le_p(resp + 8, attrs_for(&st, hp));
+            stl_le_p(resp + 8, media && !media->write ? 1 : attrs_for(&st, hp));
             stl_le_p(resp + 12, (uint32_t)cs);
             stl_le_p(resp + 16, (uint32_t)(cs >> 32));
             stl_le_p(resp + 20, load);
@@ -1622,7 +2145,13 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
             rc = vmch_answer(VMCH_RC_BADPATH);
             break;
         }
-        hp = host_path(s, path, &rc);
+        if (pi_usb_index(path)) {
+            pi_usb_list(base);
+            g_free(path);
+            g_free(resp);
+            break;
+        }
+        hp = host_path(s, path, &rc, &media, false, false);
         if (!hp) {
             g_free(path);
             g_free(resp);
@@ -1662,6 +2191,9 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
             uint32_t total, i, packed = 0;
 
             while ((name = g_dir_read_name(dir)) != NULL) {
+                if (media && pi_usb_skip(name)) {
+                    continue;
+                }
                 char *one = g_build_filename(hp, name, NULL);
                 GStatBuf st = { 0 };
                 uint32_t type = 0xFFF;
@@ -1677,12 +2209,18 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
                 } else {
                     e->attrs = 3;
                 }
-                g_free(one);
                 /* The guest is shown the mapped name, not the host one:
                  * `notes,ffb` is `notes` of type &FFB, `readme.txt` is
                  * `readme/txt`.  Listing the raw name was why a file
                  * could be catalogued and then not opened. */
                 leaf = guest_leaf_of(name, isdir, &type);
+                if (media && !isdir) {
+                    type = pi_usb_type(one, type, media);
+                }
+                if (media && !media->write) {
+                    e->attrs = 1;
+                }
+                g_free(one);
                 if (strlen(leaf) >= VMCH_MAX_NAME) {
                     g_free(leaf);
                     g_free(e);
@@ -1751,7 +2289,7 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
             rc = vmch_answer(VMCH_RC_BADPATH);
             break;
         }
-        hp = host_path(s, path, &rc);
+        hp = host_path(s, path, &rc, &media, true, false);
         if (!hp) {
             g_free(path);
             break;
@@ -1760,7 +2298,18 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
         if (fd < 0) {
             rc = vmch_answer((errno == ENOENT) ? VMCH_RC_NOTFOUND : VMCH_RC_ACCESS);
         } else {
-            close(fd);
+#ifdef _WIN32
+            if (media && _commit(fd) != 0) {
+                rc = vmch_answer(VMCH_RC_IOERR);
+            }
+#elif defined(__linux__)
+            if (media && fsync(fd) != 0) {
+                rc = vmch_answer(VMCH_RC_IOERR);
+            }
+#endif
+            if (close(fd) != 0 && media) {
+                rc = vmch_answer(VMCH_RC_IOERR);
+            }
         }
         g_free(hp);
         g_free(path);
@@ -1776,7 +2325,7 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
             rc = vmch_answer(VMCH_RC_BADPATH);
             break;
         }
-        hp = host_path(s, path, &rc);
+        hp = host_path(s, path, &rc, &media, true, true);
         if (!hp) {
             g_free(path);
             break;
@@ -1821,9 +2370,15 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
             rc = vmch_answer(VMCH_RC_BADPATH);
         } else {
             *split = '\0';
-            hp1 = host_path(s, both, &rc);
+            hp1 = host_path(s, both, &rc, &media, true, false);
             if (hp1) {
-                hp2 = host_path(s, split + 1, &rc);
+                PiUsb *other = NULL;
+                hp2 = host_path(s, split + 1, &rc, &other, true, false);
+                if (hp2 && media != other) {
+                    g_free(hp2);
+                    hp2 = NULL;
+                    rc = vmch_answer(VMCH_RC_ACCESS);
+                }
                 if (hp2 && meta_is_locked(hp1)) {
                     rc = vmch_answer(VMCH_RC_LOCKED);   /* issue #12 */
                     g_free(hp2);
@@ -1842,7 +2397,7 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
                      * as an untyped `icon`.  A rename() also carries the
                      * stored attribute xattr with the file, so a renamed
                      * object keeps its locked/public bits. */
-                    if (g_stat(hp1, &st) == 0) {
+                    if (!pi_usb_dos_stamp(media) && g_stat(hp1, &st) == 0) {
                         uint32_t type = (uint32_t)riscos_type_for(hp1, &st);
                         g_autofree char *dir = g_path_get_dirname(hp2);
                         g_autofree char *leaf = g_path_get_basename(hp2);
@@ -1948,7 +2503,18 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
         {
             struct statvfs sv;
 
-            if (statvfs(s->root, &sv) != 0) {
+            g_autofree char *path = arg_text(base, arglen);
+            const char *tail = path ? pi_usb_tail(path) : NULL;
+            const char *volume = s->root;
+            if (tail && *tail) {
+                g_autofree char *resolved = host_path(s, path, &rc, &media,
+                                                       false, false);
+                if (!resolved || !media) {
+                    break;
+                }
+                volume = media->root;
+            }
+            if (statvfs(volume, &sv) != 0) {
                 rc = vmch_answer(VMCH_RC_IOERR);
                 break;
             }
@@ -1959,7 +2525,19 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
         {
             ULARGE_INTEGER avail, total, freeb;
 
-            if (!GetDiskFreeSpaceExA(s->root, &avail, &total, &freeb)) {
+            g_autofree char *path = arg_text(base, arglen);
+            const char *tail = path ? pi_usb_tail(path) : NULL;
+            const char *volume = s->root;
+
+            if (tail && *tail) {
+                g_autofree char *resolved = host_path(s, path, &rc, &media,
+                                                       false, false);
+                if (!resolved || !media) {
+                    break;
+                }
+                volume = media->root;
+            }
+            if (!GetDiskFreeSpaceExA(volume, &avail, &total, &freeb)) {
                 rc = vmch_answer(VMCH_RC_IOERR);
                 break;
             }
@@ -2019,7 +2597,7 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
             rc = vmch_answer(VMCH_RC_BADPATH);
             break;
         }
-        hp = host_path(s, path, &rc);
+        hp = host_path(s, path, &rc, &media, true, false);
         if (!hp) {
             break;
         }
@@ -2043,7 +2621,7 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
             }
 
             type = type_of_load(load);
-            if (type != 0xFFFFFFFFu) {
+            if (!pi_usb_dos_stamp(media) && type != 0xFFFFFFFFu) {
                 /* Name it for its type now, rather than creating it and
                  * renaming a moment later. */
                 g_autofree char *dir = g_path_get_dirname(hp);
@@ -2081,7 +2659,21 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
                 if (want_len && ftruncate(fd, (off_t)want_len) != 0) {
                     rc = vmch_answer(VMCH_RC_IOERR);
                 }
-                close(fd);
+#ifdef _WIN32
+                if (media && _commit(fd) != 0) {
+                    rc = vmch_answer(VMCH_RC_IOERR);
+                }
+#elif defined(__linux__)
+                if (media && fsync(fd) != 0) {
+                    rc = vmch_answer(VMCH_RC_IOERR);
+                }
+#endif
+                if (close(fd) != 0 && media) {
+                    rc = vmch_answer(VMCH_RC_IOERR);
+                }
+                if (pi_usb_dos_stamp(media) && !pi_usb_set_type(hp, type)) {
+                    rc = vmch_answer(VMCH_RC_IOERR);
+                }
             }
             break;
         }
@@ -2185,7 +2777,12 @@ static void vmchannel_do(VMChannelState *s, hwaddr base)
                 }
 
                 type = type_of_load(load);
-                if (reason != 3 && type != 0xFFFFFFFFu) {
+                if (pi_usb_dos_stamp(media) && reason != 3 && type != 0xFFFFFFFFu) {
+                    if (!pi_usb_set_type(hp, type)) {
+                        rc = vmch_answer(VMCH_RC_IOERR);
+                        break;
+                    }
+                } else if (reason != 3 && type != 0xFFFFFFFFu) {
                     g_autofree char *dir = g_path_get_dirname(hp);
                     g_autofree char *leaf = g_path_get_basename(hp);
                     g_autofree char *stem = host_base_of(leaf);
@@ -2728,6 +3325,11 @@ static void vmchannel_class_init(ObjectClass *oc, const void *data)
      * host fds do not leak across a reboot and fill the handle table. */
     device_class_set_legacy_reset(dc, vmchannel_reset);
     device_class_set_props(dc, vmchannel_props);
+#if defined(_WIN32) || defined(__linux__)
+    object_class_property_add_bool(oc, "usb-direct", pi_usb_get_enabled,
+                                   pi_usb_set_enabled);
+    object_class_property_add_str(oc, "pi-usb", pi_usb_mask, pi_usb_connect);
+#endif
     object_class_property_add_str(oc, "pi-command", NULL, vmchannel_submit);
     object_class_property_add_str(oc, "pi-debug", NULL, vmchannel_debug);
     object_class_property_add_str(oc, "pi-result", vmchannel_result, NULL);

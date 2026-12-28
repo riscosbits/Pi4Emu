@@ -3073,6 +3073,100 @@ static inline void *mixed_store_host(CPUState *cpu, vaddr addr, MemOpIdx oi,
         !mixed_page_data(cpu, addr + full->xlat_offset, size)) {
         return NULL;
     }
+    if (host) {
+        CPUJumpCache *jc = cpu->tb_jmp_cache;
+        ram_addr_t ram = addr + full->xlat_offset;
+        ram_addr_t page = ram >> 12;
+        TBWritePage *slot = &jc->write_page[page % ARRAY_SIZE(jc->write_page)];
+        TBStoreHint *h = &jc->store_hint[lg][(addr >> 5) & 3];
+        uint64_t line = UINT64_C(1) << ((ram >> 6) & 63);
+        /* One bit every 1, 2, 4 or 8 bytes, starting at bit zero. */
+        uint32_t align = UINT32_MAX / ((1u << size) - 1);
+        uint32_t allowed = align;
+
+        h->addr = addr;
+        h->write_tag = (addr & TARGET_PAGE_MASK) | TLB_NOTDIRTY;
+        h->oi = oi;
+        h->fast = cpu_tlb_fast(cpu, mmu_idx);
+        h->desc = &cpu->neg.tlb.d[mmu_idx];
+        h->entry_offset = (uintptr_t)entry - (uintptr_t)h->fast->table;
+        h->full_offset = (uintptr_t)full - (uintptr_t)h->desc->fulltlb;
+        h->tlb_mask = h->fast->mask;
+        h->xlat_offset = full->xlat_offset;
+        h->vga = slot->vga;
+        h->migration = slot->migration;
+        h->code = slot->code;
+        h->bit = BIT_MASK(page);
+        if (qatomic_read(slot->lines) & line) {
+            uint32_t data;
+
+            h->coverage = &slot->data_bytes[(ram >> 5) & 1];
+            data = (uint32_t)qatomic_read(h->coverage);
+            /* A store can start at any aligned offset if every byte
+             * it touches is data. The full proof must still match. */
+            allowed = data;
+            for (unsigned step = 1; step < size; step <<= 1) {
+                allowed &= allowed >> step;
+            }
+            allowed &= align;
+            h->mask = UINT64_MAX;
+            h->expected = ((uint64_t)(ram & 0xfe0) << 32) | data;
+        } else {
+            h->coverage = slot->lines;
+            h->mask = line;
+            h->expected = 0;
+        }
+        /* The common exact-address case needs no variable bit test.
+         * Only publish a hint if the proof includes the original store.
+         * Its current coverage is still checked on every hit. */
+        h->allowed = allowed;
+        if (((ram ^ addr) & 31) || !(allowed & (1u << (addr & 31)))) {
+            h->fast = NULL;
+        }
+    }
+    cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
+    return (void *)host;
+}
+
+/* Only the same store operation on the owning vCPU can reuse a hint.
+ * A TLB resize changes the index mask. Reload both tables even when
+ * the mask matches, and always use the current mapping and addend. */
+static inline void *mixed_store_repeat(CPUState *cpu, vaddr addr, MemOpIdx oi,
+                                       unsigned lg)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    CPUTLBEntry *entry;
+    CPUTLBEntryFull *full;
+    uintptr_t host;
+
+    if (!jc || !tcg_cflags_has(cpu, CF_A32_FAST) ||
+        tcg_cflags_has(cpu, CF_PARALLEL)) {
+        return NULL;
+    }
+    TBStoreHint *h = &jc->store_hint[lg][(addr >> 5) & 3];
+
+    if (unlikely(addr != h->addr)) {
+        if (((addr ^ h->addr) & ~UINT64_C(31)) ||
+            !(h->allowed & (1u << (addr & 31)))) {
+            return NULL;
+        }
+    }
+    if (h->oi != oi || !h->fast || h->tlb_mask != h->fast->mask) {
+        return NULL;
+    }
+    entry = (CPUTLBEntry *)((uint8_t *)h->fast->table + h->entry_offset);
+    full = (CPUTLBEntryFull *)((uint8_t *)h->desc->fulltlb + h->full_offset);
+    if (tlb_addr_write(entry) != h->write_tag ||
+        full->xlat_offset != h->xlat_offset || full->slow_flags[MMU_DATA_STORE] ||
+        (qatomic_read(h->coverage) & h->mask) != h->expected ||
+        !(h->bit & qatomic_read(h->vga) & qatomic_read(h->migration) &
+          ~qatomic_read(h->code))) {
+        return NULL;
+    }
+    host = (uintptr_t)addr + entry->addend;
+    if (host & ((1u << lg) - 1)) {
+        return NULL;
+    }
     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
     return (void *)host;
 }

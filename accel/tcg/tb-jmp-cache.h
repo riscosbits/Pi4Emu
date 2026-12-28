@@ -18,6 +18,25 @@
 #if !defined(CONFIG_USER_ONLY) && (defined(_WIN64) || \
     (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))))
 #define TCG_MIXED_PAGE_WRITES 1
+/* One bitmap of aligned starting offsets per MMU operation and group.
+ * Descriptor addresses are stable. No TLB entry, RAM or TB is retained. */
+typedef struct TBStoreHint {
+    uint64_t addr;
+    uint32_t allowed;
+    uintptr_t write_tag;
+    unsigned oi;
+    unsigned long bit;
+    struct CPUTLBDescFast *fast;
+    struct CPUTLBDesc *desc;
+    uintptr_t entry_offset;
+    uintptr_t full_offset;
+    uintptr_t tlb_mask;
+    uint64_t xlat_offset;
+    const uint64_t *coverage;
+    uint64_t mask, expected;
+    const unsigned long *vga, *migration, *code;
+} TBStoreHint;
+
 /* Permanent addresses only. Translations, dirty flags and TLB mappings
  * are checked afresh at each store. Never cache a host RAM mapping. */
 typedef struct TBWritePage {
@@ -69,6 +88,11 @@ typedef struct CPUJumpCache {
 #endif
 #ifndef CONFIG_USER_ONLY
     TBIOHint io_hint[TB_IO_HINT_COUNT];
+#ifdef TCG_MIXED_PAGE_WRITES
+    /* No guest mappings here. Cache only arithmetic and permanent
+     * metadata addresses for a repeated aligned store. */
+    TBStoreHint store_hint[4][4];
+#endif
 #endif
 } CPUJumpCache;
 

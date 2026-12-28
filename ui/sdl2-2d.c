@@ -36,6 +36,12 @@ SDL_Rect pi4_viewport(int w, int h, int sw, int sh)
     int vw = MAX(1, MIN(w, (int64_t)h * sw / MAX(sh, 1)));
     int vh = MAX(1, MIN(h, (int64_t)w * sh / MAX(sw, 1)));
 
+    /* Use the same rectangle for direct rendering and tablet input. */
+    if (w >= sw && h >= sh && sw > 0 && sh > 0 &&
+        !g_strcmp0(g_getenv("PI4_SDL_CENTRE"), "1")) {
+        vw = sw;
+        vh = sh;
+    }
     return (SDL_Rect){ (w - vw) / 2, (h - vh) / 2, vw, vh };
 }
 

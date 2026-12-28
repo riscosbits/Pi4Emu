@@ -148,6 +148,19 @@ def prepare_module(root):
     if share.is_symlink() or not share.is_dir():
         raise ValueError('Expected a private HostFS directory.')
     # RISC OS names are case insensitive and filetype suffixes are hidden.
+    # Reuse the installed module on a seeded share. Do not overwrite a
+    # different module or follow links out of the shared tree.
+    if (share/'!Boot').is_dir():
+        for rel in ('!Boot/Choices/Boot/PreDesk', '!Boot/Resources/Pi4Boot'):
+            directory = share/rel
+            if directory.resolve() != directory or not directory.is_dir():
+                continue
+            if rel.endswith('PreDesk'):
+                path = directory/'ZPi4Ctl,ffa'
+                if path.is_file() and not path.is_symlink() and path.read_bytes() == data:
+                    return 'hostfs:$.!boot.choices.boot.predesk.zpi4ctl'
+            else:
+                share = directory
     dest = share/MODULE
     for path in share.iterdir():
         if path.name.partition(',')[0].casefold() != 'picontrol':
@@ -158,6 +171,9 @@ def prepare_module(root):
     if not dest.exists():
         with dest.open('xb') as f:
             f.write(data)
+    if share != root/'HostFS':
+        return 'hostfs:$.!boot.resources.pi4boot.picontrol'
+    return 'hostfs:$.picontrol'
 
 
 def connect_guest(q, root):
@@ -168,10 +184,10 @@ def connect_guest(q, root):
         raise RuntimeError('Enable Control Bridge and start the updated Linux engine.')
     if status != 'offline':
         return status
-    prepare_module(root)
+    module = prepare_module(root)
     key(q,'f12')
     time.sleep(.9)
-    type_text(q,'rmload hostfs:$.picontrol\n')
+    type_text(q,'rmload '+module+'\n')
     for _ in range(65):
         time.sleep(.1)
         if channel(q) == 'ready':

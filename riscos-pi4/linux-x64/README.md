@@ -1,6 +1,6 @@
 # Pi4Emu for Linux x86-64
 
-Pi4Emu 0.1.4 runs RISC OS 5.31 on the emulated Raspberry Pi 4. Linux has its own GTK settings window, SDL display and local control socket.
+Pi4Emu 0.1.6 preview 1 runs RISC OS 5.31 on the emulated Raspberry Pi 4. Linux has its own GTK settings window, SDL display and local control socket.
 
 ## Installation
 
@@ -8,9 +8,9 @@ Use one package. Run the appropriate command from the folder containing the down
 
 | Platform | Installation |
 | --- | --- |
-| Ubuntu 24.04 x86-64 | `sudo apt install ./Pi4Emu-v0.1.4-Linux-x64.deb` |
-| Fedora x86-64, experimental | `sudo dnf install ./Pi4Emu-v0.1.4-Linux-x64.rpm` |
-| Manual installation | Extract `Pi4Emu-v0.1.4-Linux-x64.tar.gz` on Linux and start `./Pi4Emu` in the extracted directory. |
+| Ubuntu 24.04 x86-64 | `sudo apt install ./Pi4Emu-v0.1.6-preview1-Linux-x64.deb` |
+| Fedora x86-64, experimental | `sudo dnf install ./Pi4Emu-v0.1.6-preview1-Linux-x64.rpm` |
+| Manual installation | Extract `Pi4Emu-v0.1.6-preview1-Linux-x64.tar.gz` on Linux and start `./Pi4Emu` in the extracted directory. |
 
 Ubuntu 24.04 under WSL2 is the tested runtime. The binary requires glibc 2.38 or later, Python 3.11 or later, GLib, pixman, zlib, libfdt and SDL2. The settings and first-run windows require GTK 3 and Python GObject bindings. Debian 13, Linux Mint 22 and Ubuntu 26.04 are possible DEB targets. They have not been tested here. The Fedora RPM has been checked as a package only. Debian 12 and Ubuntu 22.04 require a separate build. The host needs x86-64. The aarch64 name of the executable identifies the guest.
 
@@ -18,9 +18,9 @@ Ubuntu 24.04 under WSL2 is the tested runtime. The binary requires glibc 2.38 or
 
 Use Ubuntu 24.04 x86-64 or a compatible distribution. Keep the installation and writable data on a Linux filesystem. Allow at least 3 GB for the desktop plus additional space for your files. The guest starts with 2 GB of RAM.
 
-1. Obtain the original `RISCOSPi.5.30.zip` from [RISC OS Open](https://www.riscosopen.org/content/downloads/raspberry-pi). Leave it compressed. A matching clean 2 GiB Pi4Emu `card.img` also works.
-2. Open **Pi4Emu Linux** from the application menu or run the portable launcher.
-3. Choose the SD file. The installer checks its SHA-256 digest, prepares a read-only base and adds the clean writable layer, CMOS settings and bundled RISC OS 5.31 ROM. It leaves the original file alone.
+1. Open **Pi4Emu Linux** from the application menu or run the portable launcher.
+2. Select **Download and create desktop**. Pi4Emu downloads 155 MiB from [RISC OS Open](https://www.riscosopen.org/content/downloads/raspberry-pi), verifies the ZIP and the finished card, then adds the included 5.31 ROM and writable SD layer.
+3. For offline setup, select **Use a local RISCOSPi.5.30.zip or card.img** instead. Keep the original ZIP compressed. Pi4Emu leaves your source file untouched.
 4. Select **Save and start**. Shut down RISC OS before closing the window. To run with saved settings, choose the menu's start action or run `./Pi4Emu --start` from the portable folder.
 
 For a portable installation on Ubuntu 24.04 these packages supply the runtime and optional settings interface.
@@ -59,10 +59,12 @@ Shut down RISC OS and close its emulator window. In Settings choose **Back up SD
 
 ## Command line
 
+Use `pi4emu-linux --download --start` to set up a new instance and boot it with the default settings. An existing desktop is reused without downloading. For offline setup from a portable kit, use `python3 setup-linux.py ~/Downloads/RISCOSPi.5.30.zip ~/Pi4`.
+
 The following examples run from a portable kit. The setup command creates a new directory. Skip it for a desktop you have already created.
 
 ```sh
-python3 setup-linux.py ~/Downloads/RISCOSPi.5.30.zip ~/Pi4
+python3 setup-linux.py --download ~/Pi4
 python3 settings.py ~/Pi4
 python3 pi4.py ~/Pi4 --show
 python3 pi4.py ~/Pi4 --mode 1920x1080 --ram 2 --save
@@ -78,10 +80,46 @@ python3 pi4_control.py ~/Pi4 connect
 python3 pi4_control.py ~/Pi4 run 'Show Boot$Dir'
 ```
 
-Use `connect` only on a ready, idle RISC OS desktop. It places the verified PiControl module in HostFS if absent and types its load command through F12. It leaves existing different files untouched and requires no boot changes. The module runs for this session. Use `run` for one non-interactive printable ASCII command of up to 1,023 characters. It returns JSON including return code, output and a truncation flag. After a timeout the command may still execute. Check `status` and use `result` for a late reply. Output is limited to 256 KiB.
+Use `connect` only on a ready, idle RISC OS desktop. It reuses the matching PreDesk module or stages PiControl in HostFS, then loads it through F12. It leaves existing different files untouched and requires no boot changes. The module runs for this session. Use `run` for one non-interactive printable ASCII command of up to 1,023 characters. It returns JSON including return code, output and a truncation flag. After a timeout the command may still execute. Check `status` and use `result` for a late reply. Output is limited to 256 KiB.
 
 Run `python3 pi4_control.py --help` for clicks, double-clicks, drags, typing, pause and resume. The Windows Studio named pipe is separate.
 
 ## Rebuilding
 
 The companion source archive includes the QEMU changes, Linux tools, build scripts and the bundled source dependencies used by this build. See `riscos-pi4/linux-x64/BUILD.md` in that archive. The included `linux-x64.patch` contains engine changes relative to the source revision linked above. The Python and shell tools are supplied separately in this folder. See [licences](LICENCES.md) and the factory notices.
+
+
+## Choosing the boot drive
+
+Create a fresh instance and start with SDFS. With the new HostFS share empty, press F12 on the RISC OS desktop and enter
+
+    Run SDFS::0.$.!Boot.Resources.Pi4Boot.SetupHost
+
+Wait for the completion message. Press Return, shut down RISC OS and close the emulator. Choose HostFS under Boot from in Settings, or pass --boot hostfs to pi4.py. To switch back, choose SDFS. HostFS boot uses the supplied 5.31 ROM.
+
+The two choices use different writable SD layers and backups. Both share the same HostFS directory and display settings. SD backups exclude HostFS. Keep a separate backup of that directory. Existing instances retain their own SD layer. Use a new instance to get the updated boot files.
+
+
+## Removable USB sticks
+
+Insert a removable FAT32 USB stick. Up to four sticks can appear on the RISC OS icon bar. Click the drive to open it. Its menu shows access, capacity and free space. Linux can continue to see the stick. **Edits and deletions affect the real files immediately.** Avoid editing a file from both systems at once.
+
+The default is read/write where the Linux mount permits it. Tick **Do not autoconnect USB drives** in Settings before starting to disable USB for this instance. The command-line equivalent is `--usb off`. USB is independent of the Control Bridge. Fixed drives, the system SD card and other filesystem formats are ignored.
+
+Close files in both systems and choose **Dismount** in RISC OS. Wait for confirmation before unplugging. If Linux refuses, close the application using the stick and try again. If power-off is unavailable or the stick has multiple partitions, use the Linux desktop to finish ejection. The launcher never forces unmount. If Linux does not automount the drive, mount it in the desktop file manager. The portable build needs udev, udisksctl and notify-send on the host.
+
+The supplied SDFS overlay and HostFS boot include Pi4USBTask. Existing SDFS users can copy `Pi4USB,ff8` from the application directory to the HostFS share as `Pi4USBTask,ff8`. In RISC OS copy Pi4USBTask to `!Boot.Choices.Boot.Tasks` on the SD drive, then restart. Reserve the name `Pi4USB` at the root of HostFS.
+
+The guest uses direct HostFS file access. Linux reads Fat32FS creation timestamps where the filesystem reports them. When saving a RISC OS type that the filename does not imply, Linux may add a `,xxx` filetype suffix. Keep this suffix when copying files. The RISC OS Filer hides it.
+
+### Windows Subsystem for Linux
+
+Native Linux USB detection requires a Linux block device. For a Windows-owned stick, WSL2 also accepts an explicit `PI4_WSL_USB` environment variable naming an already mounted DrvFS drive root, for example `PI4_WSL_USB=/mnt/d pi4emu-linux --start`. The launcher checks the disk and volume through Windows PowerShell. Its read-only filetype helper obtains creation dates missing from DrvFS. This requires WSL interop and Windows on C:. Dismount releases the guest drive. Use Windows Eject before unplugging. Close the emulator before switching sticks on a shared drive letter.
+
+## CPU06 and display settings
+
+These packages include CPU06 ARM return prediction, register transfer and repeated store optimisations. Both Linux architectures use the same portable memory checks.
+
+- **Display** offers direct updates with proportional scaling, direct updates centred at 1:1 and SDL compatibility. At 1:1 a smaller window still shows the whole desktop with square pixels. Choose **Guest refresh rate** for 60 or 30 Hz.
+- **DNS server** defaults to the first IPv4 resolver in /etc/resolv.conf when HostNet is enabled. Choose **Manual IPv4** to specify a server, or **Use SD card** to use the RISC OS settings. Only the supplied image's 192.168.1.254 DNS destination is redirected. If no IPv4 resolver is available, the guest settings apply.
+- The corresponding pi4.py options are `--renderer centre`, `--refresh 30` and `--network on --dns manual --dns-address 192.168.1.1`. Substitute your DNS server for the example address.

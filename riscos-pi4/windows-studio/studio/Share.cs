@@ -92,6 +92,23 @@ internal sealed class Share {
     }
     // A running bridge needs no bootstrap file. Resolve one only if the
     // user requests a manual load or installs automatic loading on SD.
+    public string PrepareUsbTask(bool hostBoot) {
+        string index=Resolve("Pi4USB",true);
+        if (Directory.Exists(index) || File.Exists(index))
+            throw new IOException("Direct USB needs the name Pi4USB at the root of HostFS. Rename that item or choose working copies in Drive access.");
+        byte[] bytes;
+        using (Stream resource=typeof(Share).Assembly.GetManifestResourceStream("Pi4USB")) {
+            if(resource==null) throw new IOException("Missing embedded Pi4USB task.");
+            bytes=new BinaryReader(resource).ReadBytes((int)resource.Length);
+        }
+        const string tasks="!Boot/Choices/Boot/Tasks";
+        string folder=hostBoot || Directory.Exists(Resolve(tasks,true)) ? tasks+"/" : "";
+        string path=Resolve(folder+"Pi4USBTask,ff8",false,hostBoot);
+        if(!File.Exists(path)) Util.Atomic(path,bytes,false);
+        else if(Util.Hash(Util.ReadSmall(path,65536))!=Util.Hash(bytes))
+            throw new IOException("An existing Pi4USBTask differs from the supplied version. It was left unchanged.");
+        return "HostFS:$."+folder.Replace('/','.')+"Pi4USBTask";
+    }
     public string PrepareModule(out string guest) {
         byte[] bytes;
         using (Stream resource=typeof(Share).Assembly.GetManifestResourceStream("PiControl")) {

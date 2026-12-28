@@ -22,7 +22,7 @@ unset CPATH LIBRARY_PATH PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR
 if ! test -e build.ninja;then
  "$src/configure" --cross-prefix=aarch64-w64-mingw32- --cpu=aarch64 \
   --cc=aarch64-w64-mingw32-clang --cxx=aarch64-w64-mingw32-clang++ \
-  --target-list=aarch64-softmmu --without-default-features --without-default-devices \
+  --target-list=aarch64-softmmu --without-default-features --disable-vvfat --without-default-devices \
   --with-devices-aarch64=pi4 --enable-tcg --enable-system --enable-fdt=internal \
   --enable-pixman --enable-dx11 --disable-werror --disable-debug-info \
   --disable-download --audio-drv-list=dsound \

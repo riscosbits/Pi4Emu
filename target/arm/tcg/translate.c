@@ -38,6 +38,8 @@
     (defined(__x86_64__) || defined(__AARCH64EL__))
 #define ARM_A32_INLINE_TCG 1
 #include "accel/tcg/tb-hash.h"
+#include "accel/tcg/tlb-bounds.h"
+#include "exec/tlb-flags.h"
 #include "accel/tcg/internal-common.h"
 #endif
 
@@ -769,9 +771,33 @@ void gen_update_pc(DisasContext *s, int64_t diff)
     s->pc_save = s->pc_curr + diff;
 }
 
+#define DISAS_A32_BX DISAS_TARGET_11
+
+#ifdef ARM_A32_INLINE_TCG
+static bool a32_bx_lr(const DisasContext *s)
+{
+    /* BX LR never changes LR. Defer the R15 write to an unlinked exit. */
+    return (s->insn & 0x0fffffff) == 0x012fff1e;
+}
+#endif
+
 /* Set PC and Thumb state from var.  var is marked as dead.  */
 static inline void gen_bx(DisasContext *s, TCGv_i32 var)
 {
+#ifdef ARM_A32_INLINE_TCG
+    /* Only the last instruction of an uninstrumented ARM-state TB can
+     * defer the interworking bit. On the A32-to-A32 path Thumb stays 0. */
+    if (!s->thumb && !s->ss_active && !s->base.plugin_enabled &&
+        !arm_dc_feature(s, ARM_FEATURE_M) &&
+        (tb_cflags(s->base.tb) & ~CF_CLUSTER_MASK) == CF_A32_FAST) {
+        if (!a32_bx_lr(s)) {
+            tcg_gen_mov_i32(cpu_R[15], var);
+        }
+        s->base.is_jmp = DISAS_A32_BX;
+        s->pc_save = -1;
+        return;
+    }
+#endif
     s->base.is_jmp = DISAS_JUMP;
     tcg_gen_andi_i32(cpu_R[15], var, ~1);
     tcg_gen_andi_i32(var, var, 1);
@@ -1329,32 +1355,25 @@ void write_neon_element64(TCGv_i64 src, int reg, int ele, MemOp memop)
     }
 }
 
-/*
- * An ordinary A32 branch can be chained when it stays on the same page.
- * For a return or a cross-page branch we also need the destination's
- * current VA mapping. Look in the existing per-CPU cache in generated
- * code. Never embed a TB, host code address or mapping in the caller.
- * The normal ARM lookup remains the exit for all other cases.
- */
-static void gen_a32_cached_jump(DisasContext *s)
-{
 #ifdef ARM_A32_INLINE_TCG
+/* Use separate temporaries for each way. Carrying the calculated index
+ * across the miss label causes spills even on a primary hit. */
+static void gen_a32_jump_way(DisasContext *s, int shift, int member,
+                              TCGLabel *wrong_pc, TCGLabel *miss)
+{
     const TranslationBlock *from = s->base.tb;
     uint32_t cf = tb_cflags(from);
-    TCGLabel *miss;
     TCGv_ptr p, dest, extra;
     TCGv_i32 a, b, hash;
     TCGv_i64 pc, tag;
 
-    if ((cf & ~CF_CLUSTER_MASK) != CF_A32_FAST || s->base.plugin_enabled ||
-        s->thumb || arm_dc_feature(s, ARM_FEATURE_M) || s->ss_active ||
-        TARGET_PAGE_BITS != 12 || TB_JMP_PAGE_BITS != 6 ||
-        TB_JMP_CACHE_BITS != 12 ||
-        EX_TBFLAG_AM32(arm_tbflags_from_tb(from), CONDEXEC)) {
-        return;
-    }
-
-    miss = gen_new_label();
+#define CPU_OFF(f) ((int)offsetof(CPUState, f) - (int)sizeof(CPUState))
+    /*
+     * tb_jmp_cache_hash_bits(pc, 12). A constant PC folds to a single
+     * displacement. An aligned pointer read is atomic on these hosts;
+     * this path is only generated for single-threaded system TCG.
+     */
+    QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 16);
     p = tcg_temp_new_ptr();
     dest = tcg_temp_new_ptr();
     extra = tcg_temp_new_ptr();
@@ -1364,13 +1383,6 @@ static void gen_a32_cached_jump(DisasContext *s)
     pc = tcg_temp_new_i64();
     tag = tcg_temp_new_i64();
 
-#define CPU_OFF(f) ((int)offsetof(CPUState, f) - (int)sizeof(CPUState))
-    /*
-     * tb_jmp_cache_hash_bits(pc, 12). A constant PC folds to a single
-     * displacement. An aligned pointer read is atomic on these hosts;
-     * this path is only generated for single-threaded system TCG.
-     */
-    QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 16);
     tcg_gen_ld_ptr(p, tcg_env, CPU_OFF(tb_jmp_cache));
     tcg_gen_shri_i32(a, cpu_R[15], 6);
     tcg_gen_xor_i32(b, cpu_R[15], a);
@@ -1380,17 +1392,17 @@ static void gen_a32_cached_jump(DisasContext *s)
     tcg_gen_andi_i32(hash, a, TB_JMP_PAGE_MASK);
     tcg_gen_andi_i32(b, b, TB_JMP_ADDR_MASK);
     tcg_gen_or_i32(hash, hash, b);
-    tcg_gen_shli_i32(hash, hash, 4);
+    tcg_gen_shli_i32(hash, hash, shift);
     tcg_gen_extu_i32_i64(tag, hash);
     tcg_gen_trunc_i64_ptr(extra, tag);
     tcg_gen_add_ptr(p, p, extra);
-    tcg_gen_ld_ptr(dest, p, offsetof(CPUJumpCache, array[0].tb));
-    tcg_gen_brcondi_ptr(TCG_COND_EQ, dest, 0, miss);
+    tcg_gen_ld_ptr(dest, p, member);
+    tcg_gen_brcondi_ptr(TCG_COND_EQ, dest, 0, wrong_pc);
 
     /* With CF_PCREL excluded the full virtual PC is in the TB. */
     tcg_gen_ld_i64(tag, dest, offsetof(TranslationBlock, pc));
     tcg_gen_extu_i32_i64(pc, cpu_R[15]);
-    tcg_gen_brcond_i64(TCG_COND_NE, pc, tag, miss);
+    tcg_gen_brcond_i64(TCG_COND_NE, pc, tag, wrong_pc);
 
     /* Only the same execution context may take this exit, including
      * the cluster. CF_INVALID can never match. A BX to Thumb or any
@@ -1412,8 +1424,10 @@ static void gen_a32_cached_jump(DisasContext *s)
      * Only interworking can change the execution state on these exits.
      * Check it even for direct branches: BLX immediate sets Thumb too.
      */
-    tcg_gen_ld8u_i32(a, tcg_env, offsetof(CPUARMState, thumb));
-    tcg_gen_brcondi_i32(TCG_COND_NE, a, 0, miss);
+    if (s->base.is_jmp != DISAS_A32_BX) {
+        tcg_gen_ld8u_i32(a, tcg_env, offsetof(CPUARMState, thumb));
+        tcg_gen_brcondi_i32(TCG_COND_NE, a, 0, miss);
+    }
 
     /* GDB, stepping, tracing and instruction limits always go through
      * the ordinary lookup, even when enabled after translation. */
@@ -1432,6 +1446,49 @@ static void gen_a32_cached_jump(DisasContext *s)
 
     tcg_gen_ld_ptr(p, dest, offsetof(TranslationBlock, tc.ptr));
     tcg_gen_goto_ptr(p);
+}
+#endif
+
+/*
+ * An ordinary A32 branch can be chained when it stays on the same page.
+ * For a return or a cross-page branch we also need the destination's
+ * current VA mapping. Look in the existing per-CPU cache in generated
+ * code. Never embed a TB, host code address or mapping in the caller.
+ * The normal ARM lookup remains the exit for all other cases.
+ */
+static void gen_a32_cached_jump(DisasContext *s)
+{
+#ifdef ARM_A32_INLINE_TCG
+    const TranslationBlock *from = s->base.tb;
+    uint32_t cf = tb_cflags(from);
+    TCGLabel *miss, *victim;
+
+    if ((cf & ~CF_CLUSTER_MASK) != CF_A32_FAST || s->base.plugin_enabled ||
+        s->thumb || arm_dc_feature(s, ARM_FEATURE_M) || s->ss_active ||
+        TARGET_PAGE_BITS != 12 || TB_JMP_PAGE_BITS != 6 ||
+        TB_JMP_CACHE_BITS != 12 ||
+        EX_TBFLAG_AM32(arm_tbflags_from_tb(from), CONDEXEC)) {
+        return;
+    }
+
+    miss = gen_new_label();
+    victim = miss;
+#if defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))
+    if (s->base.is_jmp == DISAS_A32_BX) {
+        victim = gen_new_label();
+    }
+#endif
+    gen_a32_jump_way(s, 4, offsetof(CPUJumpCache, array[0].tb),
+                      victim, miss);
+#if defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))
+    /* Only a PC miss may use the second way. Validate the complete TB
+     * and all runtime guards again, without changing either slot. */
+    if (victim != miss) {
+        QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->victim[0]) != 8);
+        gen_set_label(victim);
+        gen_a32_jump_way(s, 3, offsetof(CPUJumpCache, victim[0]), miss, miss);
+    }
+#endif
     gen_set_label(miss);
 #endif
 }
@@ -5367,14 +5424,15 @@ static TCGLabel *gen_a32_ram_block(DisasContext *s, arg_ldst_block *a,
 {
 #ifdef ARM_A32_INLINE_TCG
     TCGLabel *slow, *done;
-    TCGv_i32 addr, limit;
+    TCGv_i32 addr;
     TCGv_i64 va, slot, tag, page, mask;
     TCGv_ptr entry, host;
     int fi, off, disp;
 
     /* Without writeback the base may also be a destination. The host
      * address is computed once, before any register is modified. */
-    if (n < 4 || a->u || (a->w && (a->list & (1u << a->rn))) ||
+    if ((n < 4 && !(n == 3 && a->rn == 13 && a->w)) ||
+        a->u || (a->w && (a->list & (1u << a->rn))) ||
         s->thumb || s->sctlr_b || s->be_data != MO_LE ||
         s->base.plugin_enabled || !ENABLE_ARCH_7 ||
         (tb_cflags(s->base.tb) & (CF_PARALLEL | CF_PCREL | CF_MEMI_ONLY))) {
@@ -5384,11 +5442,6 @@ static TCGLabel *gen_a32_ram_block(DisasContext *s, arg_ldst_block *a,
     slow = gen_new_label();
     done = gen_new_label();
     addr = op_addr_block_pre(s, a, n);
-    limit = tcg_temp_new_i32();
-    /* Misalignment rotates into the high bits, failing the unsigned test. */
-    tcg_gen_andi_i32(limit, addr, TARGET_PAGE_SIZE - 1);
-    tcg_gen_rotri_i32(limit, limit, 2);
-    tcg_gen_brcondi_i32(TCG_COND_GTU, limit, TARGET_PAGE_SIZE / 4 - n, slow);
 
     /* Mirror prepare_host_addr. An exact tag match rules out all TLB
      * flags, including watchpoints, MMIO, ROM writes and clean pages. */
@@ -5411,7 +5464,16 @@ static TCGLabel *gen_a32_ram_block(DisasContext *s, arg_ldst_block *a,
     tcg_gen_trunc_i64_ptr(entry, slot);
     tcg_gen_ld_i64(tag, entry, load ? offsetof(CPUTLBEntry, addr_read)
                                    : offsetof(CPUTLBEntry, addr_write));
-    tcg_gen_andi_i64(page, va, TARGET_PAGE_MASK);
+    /*
+     * Index by the first word, compare the tag with the last. Consecutive
+     * pages occupy different TLB slots and the range spans at most two
+     * pages. The bottom two bits test alignment in the same comparison.
+     * Keep the sum wide so an A32 wrap also takes the ordinary path.
+     */
+    QEMU_BUILD_BUG_ON(CPU_TLB_DYN_MIN_BITS < 1);
+    QEMU_BUILD_BUG_ON(TLB_FLAGS_MASK & 3);
+    tcg_gen_addi_i64(page, va, (n - 1) * 4);
+    tcg_gen_andi_i64(page, page, TARGET_PAGE_MASK | 3);
     tcg_gen_brcond_i64(TCG_COND_NE, tag, page, slow);
 
     tcg_gen_ld_i64(tag, entry, offsetof(CPUTLBEntry, addend));
@@ -5433,7 +5495,11 @@ static TCGLabel *gen_a32_ram_block(DisasContext *s, arg_ldst_block *a,
         disp += 4;
     }
     if (a->w) {
-        tcg_gen_addi_i32(cpu_R[a->rn], cpu_R[a->rn], a->i ? disp : -disp);
+        if (!a->i && a->b) {
+            tcg_gen_mov_i32(cpu_R[a->rn], addr);
+        } else {
+            tcg_gen_addi_i32(cpu_R[a->rn], cpu_R[a->rn], a->i ? disp : -disp);
+        }
     }
     tcg_gen_br(done);
     gen_set_label(slow);
@@ -7208,6 +7274,50 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
             gen_update_pc(dc, curr_insn_len(dc));
             gen_goto_ptr();
             break;
+        case DISAS_A32_BX: {
+            TCGLabel *slow = gen_new_label();
+            TCGv_i32 bit = tcg_temp_new_i32();
+
+#ifdef ARM_A32_INLINE_TCG
+            /*
+             * The LR seen during translation is only a prediction. If a
+             * later return actually supplies that same ARM PC, a normal
+             * same-page TB link can replace the indirect lookup. Never
+             * retain a host address. QEMU manages and unlinks slot zero
+             * exactly as for a direct branch. The failed predicate, if
+             * present, owns slot one. For BX LR, only the unlinked and
+             * mispredicted paths need an explicit PC write.
+             */
+            uint32_t predicted = cpu_env(cpu)->regs[14];
+            bool lr = a32_bx_lr(dc);
+
+            if (!(predicted & 3) &&
+                translator_use_goto_tb(&dc->base, predicted) &&
+                !EX_TBFLAG_AM32(arm_tbflags_from_tb(dc->base.tb), CONDEXEC)) {
+                TCGLabel *other = gen_new_label();
+
+                tcg_gen_brcondi_i32(TCG_COND_NE, cpu_R[lr ? 14 : 15],
+                                    predicted, other);
+                tcg_gen_goto_tb(0);
+                if (lr) {
+                    tcg_gen_movi_i32(cpu_R[15], predicted);
+                }
+                tcg_gen_exit_tb(dc->base.tb, 0);
+                gen_set_label(other);
+            }
+            if (lr) {
+                tcg_gen_mov_i32(cpu_R[15], cpu_R[14]);
+            }
+#endif
+            tcg_gen_brcondi_i32(TCG_COND_TSTNE, cpu_R[15], 1, slow);
+            gen_a32_cached_jump(dc);
+            gen_set_label(slow);
+            tcg_gen_andi_i32(bit, cpu_R[15], 1);
+            store_cpu_field(bit, thumb);
+            tcg_gen_andi_i32(cpu_R[15], cpu_R[15], ~1);
+            gen_goto_ptr();
+            break;
+        }
         case DISAS_JUMP:
             gen_a32_cached_jump(dc);
             gen_goto_ptr();

@@ -3,6 +3,7 @@
 """Pi4Emu Linux launcher. Create a desktop once and keep its state across updates."""
 import argparse
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -10,15 +11,19 @@ import sys
 HERE = Path(__file__).resolve().parent
 
 
+def setup_command(root, source=None):
+    return [sys.executable, '-B', '-X', 'utf8', str(HERE/'setup-linux.py'),
+            source if source else '--download', str(root)]
+
+
 def first_run(root):
     from settings import Gtk, GLib
     dialog = Gtk.Dialog(title='Set up Pi4Emu')
     dialog.set_default_size(520,-1)
     dialog.set_border_width(15)
-    dialog.add_button('Cancel',Gtk.ResponseType.CANCEL)
+    cancel = dialog.add_button('Cancel',Gtk.ResponseType.CANCEL)
     create = dialog.add_button('Create desktop',Gtk.ResponseType.OK)
     create.get_style_context().add_class('suggested-action')
-    create.set_sensitive(False)
     body = dialog.get_content_area()
     body.set_spacing(15)
     body.set_border_width(8)
@@ -31,20 +36,31 @@ def first_run(root):
         return label
 
     note('').set_markup('<span size="x-large" weight="bold">Create your RISC OS desktop</span>')
-    note('Choose the original RISCOSPi.5.30.zip from RISC OS Open or a matching Pi4Emu card.img. '
-         'The RISC OS 5.31 ROM and a clean writable SD layer are included.')
+    note('The RISC OS 5.31 ROM and a writable SD layer are included. Choose how to get the base card.')
+    online = Gtk.RadioButton.new_with_label_from_widget(None, 'Download from RISC OS Open (155 MiB)')
+    offline = Gtk.RadioButton.new_with_label_from_widget(online, 'Use a local RISCOSPi.5.30.zip or card.img')
+    body.pack_start(online,False,False,0)
+    body.pack_start(offline,False,False,0)
+    online.set_active(True)
     page = Gtk.LinkButton.new_with_label('https://www.riscosopen.org/content/downloads/raspberry-pi',
                                          'RISC OS Open downloads')
     page.set_halign(Gtk.Align.START)
-    body.pack_start(page,False,False,0)
     chooser = Gtk.FileChooserButton.new('Select the original SD image',Gtk.FileChooserAction.OPEN)
     filt = Gtk.FileFilter()
     filt.set_name('SD image or ZIP')
     for pattern in ('*.zip','*.img','*.ZIP','*.IMG'):
         filt.add_pattern(pattern)
     chooser.add_filter(filt)
-    chooser.connect('file-set',lambda w:create.set_sensitive(bool(w.get_filename())))
     body.pack_start(chooser,False,False,0)
+    body.pack_start(page,False,False,0)
+    def update(*_):
+        local = offline.get_active()
+        chooser.set_sensitive(local)
+        create.set_label('Create desktop' if local else 'Download and create desktop')
+        create.set_sensitive(not local or bool(chooser.get_filename()))
+    offline.connect('toggled',update)
+    chooser.connect('file-set',update)
+    update()
     note('Allow at least 3 GB for the new copy and room for later changes.')
     location=note(str(root))
     location.set_selectable(True)
@@ -54,34 +70,64 @@ def first_run(root):
     dialog.show_all()
     progress.hide()
     while dialog.run()==Gtk.ResponseType.OK:
-        source=chooser.get_filename()
-        if not source:
+        source=chooser.get_filename() if offline.get_active() else None
+        if offline.get_active() and not source:
+            continue
+        try:
+            p = subprocess.Popen(setup_command(root,source), stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT)
+        except OSError as exc:
+            status.set_text(str(exc))
             continue
         dialog.set_deletable(False)
-        dialog.get_action_area().set_sensitive(False)
-        chooser.set_sensitive(False)
-        status.set_text('Checking the image and creating your private desktop…')
+        for widget in (create,online,offline,chooser,page):
+            widget.set_sensitive(False)
+        status.set_text('Starting setup…')
+        progress.set_fraction(0)
         progress.show()
-        p = subprocess.Popen([sys.executable,'-B',str(HERE/'setup-linux.py'),source,str(root)],
-                             stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
         loop = GLib.MainLoop()
+        def stop(_, response):
+            if response in (Gtk.ResponseType.CANCEL, Gtk.ResponseType.DELETE_EVENT) and p.poll() is None:
+                cancel.set_sensitive(False)
+                status.set_text('Cancelling…')
+                p.send_signal(signal.SIGINT)
+        handler = dialog.connect('response',stop)
+        os.set_blocking(p.stdout.fileno(), False)
+        pending = b''
+        message = ''
         def tick():
-            progress.pulse()
-            if p.poll() is None:
-                return True
-            loop.quit()
-            return False
+            nonlocal pending, message
+            done = p.poll() is not None
+            pending += p.stdout.read() or b''
+            lines = pending.split(b'\n')
+            pending = lines.pop()
+            if done and pending:
+                lines.append(pending)
+            if lines:
+                message = lines[-1].decode('utf-8','replace').strip()
+                if cancel.get_sensitive():
+                    status.set_text(message)
+            percent = message.rsplit(' ',1)[-1]
+            if percent.endswith('%') and percent[:-1].isdigit():
+                progress.set_fraction(int(percent[:-1])/100)
+            else:
+                progress.pulse()
+            if done:
+                loop.quit()
+            return not done
         GLib.timeout_add(100,tick)
         loop.run()
-        err = p.communicate()[1]
+        dialog.disconnect(handler)
+        p.stdout.close()
         if p.returncode == 0:
             dialog.destroy()
             return True
         progress.hide()
-        chooser.set_sensitive(True)
+        for widget in (online,offline,cancel,page):
+            widget.set_sensitive(True)
         dialog.set_deletable(True)
-        dialog.get_action_area().set_sensitive(True)
-        status.set_text(err.strip().splitlines()[-1] if err else 'Unable to create the desktop.')
+        update()
+        status.set_text(message or 'Unable to create the desktop. Retry or choose a local file.')
     dialog.destroy()
     return False
 
@@ -91,10 +137,17 @@ def main():
     default=Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'Pi4Emu/default'
     parser.add_argument('--instance',type=Path,default=default)
     parser.add_argument('--start',action='store_true',help='Start with saved settings')
+    parser.add_argument('--download',action='store_true',
+                        help='For a new instance, download and verify the SD image without asking')
     opts=parser.parse_args()
     root=opts.instance.expanduser().resolve()
-    if not root.exists() and not first_run(root):
-        return
+    if not root.exists():
+        if opts.download:
+            result = subprocess.run(setup_command(root))
+            if result.returncode:
+                raise SystemExit(1)
+        elif not first_run(root):
+            return
     if not (root/'sd.qcow2').is_file():
         from settings import Gtk
         alert=Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,buttons=Gtk.ButtonsType.CLOSE,

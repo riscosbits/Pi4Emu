@@ -22,6 +22,14 @@
  * THE SOFTWARE.
  */
 
+#if defined(_WIN64) && defined(CONFIG_SOFTMMU)
+#include "accel/tcg/tb-jmp-cache.h"
+#ifdef TCG_MIXED_PAGE_WRITES
+#define TCG_WIN64_MIXED_STORES
+static const tcg_insn_unit *mixed_store_entry[MO_64 + 1];
+#endif
+#endif
+
 /* Used for function call generation. */
 #define TCG_TARGET_STACK_ALIGN 16
 #if defined(_WIN64)
@@ -230,6 +238,7 @@ static bool tcg_target_const_match(int64_t val, int ct,
 #define OPC_ARITH_EvIz	(0x81)
 #define OPC_ARITH_EvIb	(0x83)
 #define OPC_ARITH_GvEv	(0x03)		/* ... plus (ARITH_FOO << 3) */
+#define OPC_BT_EvGv     (0xa3 | P_EXT)
 #define OPC_ANDN        (0xf2 | P_EXT38)
 #define OPC_ADD_GvEv	(OPC_ARITH_GvEv | (ARITH_ADD << 3))
 #define OPC_AND_GvEv    (OPC_ARITH_GvEv | (ARITH_AND << 3))
@@ -1869,7 +1878,15 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     }
 
     tcg_out_st_helper_args(s, l, &ldst_helper_param);
-    tcg_out_branch(s, 1, qemu_st_helpers[opc & MO_SIZE]);
+#ifdef TCG_WIN64_MIXED_STORES
+    if (s->addr_type == TCG_TYPE_I32 && !(opc & MO_BSWAP) &&
+        (opc & MO_SIZE) <= MO_64) {
+        tcg_out_branch(s, 1, mixed_store_entry[opc & MO_SIZE]);
+    } else
+#endif
+    {
+        tcg_out_branch(s, 1, qemu_st_helpers[opc & MO_SIZE]);
+    }
 
     tcg_out_jmp(s, l->raddr);
     return true;
@@ -4521,6 +4538,148 @@ static const int tcg_target_callee_save_regs[] = {
       + TCG_TARGET_STACK_ALIGN - 1) \
      & ~(TCG_TARGET_STACK_ALIGN - 1))
 
+#ifdef TCG_WIN64_MIXED_STORES
+/*
+ * An aligned native-endian store into data on an executable
+ * page trips TLB_NOTDIRTY every time. Share one Win64 entry
+ * per width. Restore the environment for the ordinary C helper
+ * on a miss. There is no embedded guest mapping or host data address.
+ *
+ * Mirror mixed_store_repeat for 1, 2, 4 and 8 byte stores. Hints are
+ * published by mixed_store_host after a complete lookup. The same vCPU
+ * checks both live tables, code coverage and dirty bits on each use.
+ */
+static void tcg_out_mixed_store(TCGContext *s, MemOp size)
+{
+    const TCGReg cpu = TCG_AREG0, addr = TCG_REG_EDX;
+    const TCGReg host = TCG_REG_ECX;
+    const TCGReg val = TCG_REG_R8, oi = TCG_REG_R9;
+    const TCGReg h = TCG_REG_R11, tmp = TCG_REG_R10, a = TCG_REG_EAX;
+    tcg_insn_unit *fail[16];
+    unsigned count = 0;
+    static const int dirty[] = {
+        offsetof(TBStoreHint, vga),
+        offsetof(TBStoreHint, migration),
+        offsetof(TBStoreHint, code)
+    };
+
+#define ENV_OFF(f) ((int)offsetof(CPUState, f) - (int)sizeof(CPUState))
+#define H_OFF(f) offsetof(TBStoreHint, f)
+#define REJECT(cond) do {                                               \
+        tcg_out_opc(s, OPC_JCC_long + (cond), 0, 0, 0);                \
+        g_assert(count < ARRAY_SIZE(fail));                            \
+        fail[count++] = s->code_ptr;                                   \
+        s->code_ptr += 4;                                              \
+    } while (0)
+#define MATCH64(reg, field) do {                                        \
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv + P_REXW, reg, h,          \
+                             H_OFF(field));                             \
+        REJECT(JCC_JNE);                                                \
+    } while (0)
+
+    /* The stub uses the normal Windows x64 helper ABI and only
+     * clobbers volatile registers. The return address and all stack
+     * arguments remain intact, including on the tail call to C. */
+    QEMU_BUILD_BUG_ON(sizeof(unsigned long) != 4);
+    QEMU_BUILD_BUG_ON(sizeof(((CPUTLBEntryFull *)0)->xlat_offset) != 8);
+    QEMU_BUILD_BUG_ON(sizeof(((TBStoreHint *)0)->oi) != 4);
+    QEMU_BUILD_BUG_ON(TCG_AREG0 != TCG_REG_EBP);
+    QEMU_BUILD_BUG_ON(sizeof(((CPUTLBEntryFull *)0)->slow_flags[0]) != 1);
+    QEMU_BUILD_BUG_ON(sizeof(TBStoreHint) != 128);
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(((CPUJumpCache *)0)->store_hint[2]) != 4);
+    while ((uintptr_t)s->code_ptr & 63) {
+        tcg_out8(s, 0x90);
+    }
+    mixed_store_entry[size] = tcg_splitwx_to_rx(s->code_ptr);
+    tcg_out_ld(s, TCG_TYPE_I32, a, cpu, ENV_OFF(tcg_cflags));
+    tgen_arithi(s, ARITH_AND, a, CF_A32_FAST | CF_PARALLEL, 0);
+    tgen_arithi(s, ARITH_CMP, a, CF_A32_FAST, 0);
+    REJECT(JCC_JNE);
+    tcg_out_ld(s, TCG_TYPE_PTR, h, cpu, ENV_OFF(tb_jmp_cache));
+    tcg_out_modrm(s, OPC_TESTL + P_REXW, h, h);
+    REJECT(JCC_JE);
+
+    /* Select store_hint[size][addr >> 5 & 3]. Shifting the two
+     * selected address bits left by two gives the 128-byte stride. */
+    tcg_out_mov(s, TCG_TYPE_I32, a, addr);
+    tgen_arithi(s, ARITH_AND, a, 3 << 5, 0);
+    tcg_out_modrm_sib_offset(s, OPC_LEA + P_REXW, h, h, a, 2,
+                             offsetof(CPUJumpCache, store_hint[size]));
+    /* BT with a register operand selects one of the 32 starting
+     * offsets already proved by the C helper, including alignment.
+     * A miss must leave the address intact for the full helper. */
+    tcg_out_ld(s, TCG_TYPE_I64, a, h, H_OFF(addr));
+    tgen_arithr(s, ARITH_XOR + P_REXW, a, addr);
+    tgen_arithi(s, ARITH_CMP + P_REXW, a, 31, 0);
+    REJECT(JCC_JA);
+    tcg_out_ld(s, TCG_TYPE_I32, tmp, h, H_OFF(allowed));
+    tcg_out_modrm(s, OPC_BT_EvGv, addr, tmp);
+    REJECT(JCC_JAE);
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv, oi, h, H_OFF(oi));
+    REJECT(JCC_JNE);
+    tcg_out_ld(s, TCG_TYPE_PTR, tmp, h, H_OFF(fast));
+    tcg_out_modrm(s, OPC_TESTL + P_REXW, tmp, tmp);
+    REJECT(JCC_JE);
+    tcg_out_ld(s, TCG_TYPE_PTR, a, tmp, offsetof(CPUTLBDescFast, mask));
+    MATCH64(a, tlb_mask);
+
+    /* Resolve the live host address early. RCX can be recovered from
+     * the fixed TCG environment register on any slow exit. */
+    tcg_out_ld(s, TCG_TYPE_PTR, tmp, tmp, offsetof(CPUTLBDescFast, table));
+    tcg_out_modrm_offset(s, OPC_ADD_GvEv + P_REXW,
+                         tmp, h, H_OFF(entry_offset));
+    tcg_out_ld(s, TCG_TYPE_PTR, a, tmp, offsetof(CPUTLBEntry, addr_write));
+    MATCH64(a, write_tag);
+    tcg_out_ld(s, TCG_TYPE_PTR, host, tmp, offsetof(CPUTLBEntry, addend));
+    tcg_out_modrm_sib_offset(s, OPC_LEA + P_REXW, host, host, addr, 0, 0);
+    tcg_out_modrm(s, OPC_TESTL + P_REXW, host, host);
+    REJECT(JCC_JE);
+    if (size != MO_8) {
+        tcg_out_modrm(s, OPC_GRP3_Eb, EXT3_TESTi, host);
+        tcg_out8(s, (1u << size) - 1);
+        REJECT(JCC_JNE);
+    }
+
+    tcg_out_ld(s, TCG_TYPE_PTR, a, h, H_OFF(desc));
+    tcg_out_ld(s, TCG_TYPE_PTR, a, a, offsetof(CPUTLBDesc, fulltlb));
+    tcg_out_modrm_offset(s, OPC_ADD_GvEv + P_REXW,
+                         a, h, H_OFF(full_offset));
+    tcg_out_modrm_offset(s, OPC_GRP3_Eb, EXT3_TESTi, a,
+                         offsetof(CPUTLBEntryFull, slow_flags[MMU_DATA_STORE]));
+    tcg_out8(s, 0xff);
+    REJECT(JCC_JNE);
+    tcg_out_ld(s, TCG_TYPE_I64, a, a, offsetof(CPUTLBEntryFull, xlat_offset));
+    MATCH64(a, xlat_offset);
+
+    tcg_out_ld(s, TCG_TYPE_PTR, tmp, h, H_OFF(coverage));
+    tcg_out_ld(s, TCG_TYPE_I64, a, tmp, 0);
+    tcg_out_modrm_offset(s, OPC_AND_GvEv + P_REXW, a, h, H_OFF(mask));
+    MATCH64(a, expected);
+    tcg_out_ld(s, TCG_TYPE_I32, a, h, H_OFF(bit));
+    for (unsigned i = 0; i < ARRAY_SIZE(dirty); i++) {
+        tcg_out_ld(s, TCG_TYPE_PTR, tmp, h, dirty[i]);
+        tcg_out_modrm_offset(s, OPC_TESTL, a, tmp, 0);
+        REJECT(i == 2 ? JCC_JNE : JCC_JE);
+    }
+    /* The guest and host addresses are naturally aligned. On x86-64
+     * a single native store supplies atomicity and the required L/S
+     * ordering, as on the ordinary TLB hit path. */
+    tcg_out_qemu_st_direct(s, val, -1,
+                           (HostAddress){ .base = host, .index = -1 }, size);
+    tcg_out_opc(s, OPC_RET, 0, 0, 0);
+
+    for (unsigned i = 0; i < count; i++) {
+        tcg_patch32(fail[i], s->code_ptr - fail[i] - 4);
+    }
+    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_ECX, TCG_AREG0);
+    tcg_out_jmp(s, qemu_st_helpers[size]);
+#undef MATCH64
+#undef REJECT
+#undef H_OFF
+#undef ENV_OFF
+}
+#endif
+
 /* Generate global QEMU prologue and epilogue code */
 static void tcg_target_qemu_prologue(TCGContext *s)
 {
@@ -4576,6 +4735,11 @@ static void tcg_target_qemu_prologue(TCGContext *s)
         tcg_out_pop(s, tcg_target_callee_save_regs[i]);
     }
     tcg_out_opc(s, OPC_RET, 0, 0, 0);
+#ifdef TCG_WIN64_MIXED_STORES
+    for (int k = MO_8; k <= MO_64; k++) {
+        tcg_out_mixed_store(s, k);
+    }
+#endif
 }
 
 static void tcg_out_tb_start(TCGContext *s)

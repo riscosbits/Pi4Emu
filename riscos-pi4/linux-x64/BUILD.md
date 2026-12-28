@@ -42,3 +42,8 @@ To recreate the Ubuntu package, copy the newly built engine into the portable bi
 
 
 Both package builders use `stage-linux.py`. Include `PiControl,ffa` from `riscos-pi4/windows-studio/studio/` in the binary kit alongside the scripts. The matching assembler source is `PiControl.s` in that directory. To generate an x86-64 RPM from the same kit, install the distribution's rpmbuild tools and run `bash make-rpm.sh /path/to/new-package.rpm`. Both scripts expect GNU/Linux and an unused output filename. They produce unsigned local packages. Neither installs anything.
+
+
+## Direct USB
+
+Include pi4_usb.py and Pi4USB,ff8 beside pi4.py for all builds, including ARM64. Regenerate the task with sh build-pi4usb.sh and GNU Arm Embedded GCC and binutils. The task is installed on the factory SDFS layer. Supply factory/sd.qcow2 matching the digest in setup-linux.py. Existing instances keep their own SD layer.

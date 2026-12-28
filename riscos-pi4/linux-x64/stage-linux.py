@@ -16,7 +16,7 @@ for folder in (app, docs, menu, commands):
     folder.mkdir(parents=True)
 for name in ('Pi4Emu','qemu-system-aarch64','pi4.py','pi4_control.py',
              'riscos_screenshot.py','settings.py','sd_backup.py','pi4_rom.py',
-             'setup-linux.py','check-display.py','PiControl,ffa'):
+             'setup-linux.py','check-display.py','PiControl,ffa','pi4_usb.py','Pi4USB,ff8'):
     shutil.copyfile(kit/name, app/name)
     if name in ('Pi4Emu','qemu-system-aarch64'):
         (app/name).chmod(0o755)

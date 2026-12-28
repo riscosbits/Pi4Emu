@@ -20,6 +20,9 @@ internal sealed class Settings {
     public int Refresh = 60;
     public string Colours = "Auto";
     public string DnsMode = "Auto", DnsAddress = "";
+    // Previous profiles stored a positive opt-in flag, often false by
+    // default. The new setting is explicitly opt-out, including on upgrade.
+    public bool NoUsbAutoConnect = false;
     public bool Sound = true, Network = true, Bridge = false;
     public bool FullCopy = false, RelativePC = false, FileRam = false;
     public string BaseImage = "";
@@ -349,6 +352,7 @@ internal static class Machine {
         if (s.Mode != "") a.AddRange(new string[]{"-global","bcm2835-property.mode=" + s.Mode});
         if (s.Colours=="Swap" || (s.Colours=="Auto" && p.Digest!=Profile.Hash530))
             a.AddRange(new string[]{"-global","bcm2835-fb.reverse-pixel-order=on"});
+        if (!s.NoUsbAutoConnect) a.AddRange(new string[]{"-global","vmchannel.usb-direct=on"});
         if (s.Bridge) a.AddRange(new string[]{"-global","vmchannel.control=on"});
         return a;
     }

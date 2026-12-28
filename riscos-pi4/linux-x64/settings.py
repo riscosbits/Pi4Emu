@@ -27,7 +27,7 @@ class Settings(Gtk.Window):
         self.cfg = pi4.load(self.path)
         self.inputs = {}
         self.start_requested = False
-        self.set_default_size(510, -1)
+        self.set_default_size(550, 680)
         self.set_border_width(18)
         self.set_resizable(True)
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -45,7 +45,10 @@ class Settings(Gtk.Window):
         self.state = label('',True)
         body.pack_start(self.state,False,False,0)
         grid = Gtk.Grid(column_spacing=24,row_spacing=7)
-        body.pack_start(grid,False,False,0)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(grid)
+        body.pack_start(scroll,True,True,0)
         def option(name, title, titles, description):
             control = Gtk.ComboBoxText()
             row = len(self.inputs)
@@ -60,24 +63,46 @@ class Settings(Gtk.Window):
             grid.attach(text,0,row,1,1)
             grid.attach(control,1,row,1,1)
 
+        option('boot','Boot from',['SDFS','HostFS'],
+               'Choose SDFS for the first boot. Run SetupHost once before selecting HostFS.')
         option('mode','Startup resolution',['Automatic (RISC OS)']+
                [s.replace('x',' × ') for s in pi4.MODES[1:]],
                'Select a preferred display timing. Resizing the window keeps square pixels.')
         option('ram','Memory',['2 GB','4 GB'],'4 GB requires additional host memory.')
         option('backing','RAM storage',['Automatic','System memory','Temporary file'],
                'Automatic uses a temporary file for 4 GB in WSL. Files use local disk space until the emulator exits.')
-        option('renderer','Display',['Direct updates','SDL compatibility'],
-               'Direct updates redraw only changed areas. Both options keep the pointer separate.')
+        option('renderer','Display',['Direct updates · fit','SDL compatibility','Direct updates · centre at 1:1'],
+               'Centre at 1:1 keeps native pixels in larger windows. Smaller windows always fit the desktop.')
+        option('refresh','Guest refresh rate',['60 Hz','30 Hz'],'Select the guest vertical sync rate.')
         option('colours','Colour order',['Automatic (ROM)','RISC OS 5.31','ROM default'],
                'Automatic uses native colours for the stock 5.30 ROM and the correction for 5.31.')
         option('sound','Sound',['Automatic','Off','SDL audio'],
                'Automatic uses SDL audio on native Linux and starts silently in WSL.')
         option('network','HostNet',['Off','Use host sockets'],
                'Allows guest applications to use network sockets with your Linux account.')
+        option('dns','DNS server',['Automatic (Linux)','Use SD card','Manual IPv4'],
+               'Redirect the factory DNS server only. Custom RISC OS resolvers are left alone.')
         option('bridge','Control Bridge',['Enabled, private','Off'],
                'Allow local control, screenshots and PiControl guest commands through a private socket.')
 
+        self.no_usb = Gtk.CheckButton(label='Do not autoconnect USB drives')
+        self.no_usb.set_active(self.cfg['usb'] == 'off')
+        self.no_usb.set_tooltip_text('Removable FAT32 sticks open read/write. Dismount requests safe removal in Linux.')
         row = len(self.inputs)
+        self.address = Gtk.Entry()
+        self.address.set_max_length(15)
+        self.address.set_text(self.cfg['dns_address'])
+        grid.attach(label('DNS IPv4 address'),0,row,1,1)
+        grid.attach(self.address,1,row,1,1)
+        def dns_controls(*_):
+            enabled = self.inputs['network'].get_active_id() == 'on'
+            self.inputs['dns'].set_sensitive(enabled)
+            self.address.set_sensitive(enabled and self.inputs['dns'].get_active_id() == 'manual')
+        for key in ('network','dns'):
+            self.inputs[key].connect('changed',dns_controls)
+        dns_controls()
+        grid.attach(self.no_usb, 0, row+1, 2, 1)
+        row += 2
         romline = Gtk.Box(spacing=5)
         self.rom = Gtk.FileChooserButton.new('Select a Pi RISCOS.IMG or ROM ZIP', Gtk.FileChooserAction.OPEN)
         self.rom.set_width_chars(17)
@@ -162,8 +187,8 @@ class Settings(Gtk.Window):
         dialog.run()
         dialog.destroy()
 
-    def choose_backup(self):
-        names = sd_backup.snapshots(self.root)
+    def choose_backup(self, boot):
+        names = sd_backup.snapshots(self.root, boot)
         if not names:
             self.alert('No SD backups yet', 'Use Back up SD to create the first copy.')
             return None
@@ -194,7 +219,8 @@ class Settings(Gtk.Window):
         if self.working:
             return
         try:
-            name = self.choose_backup() if restore else None
+            boot = self.inputs['boot'].get_active_id()
+            name = self.choose_backup(boot) if restore else None
         except (OSError, ValueError) as exc:
             self.alert('Cannot read SD backups', str(exc), True)
             return
@@ -217,11 +243,11 @@ class Settings(Gtk.Window):
         def run():
             try:
                 if restore:
-                    safety = sd_backup.restore(self.root, name)
+                    safety = sd_backup.restore(self.root, name, boot)
                     GLib.idle_add(finished, 'SD restored',
                                   f'The previous SD layer is saved in {safety}', False)
                 else:
-                    dest = sd_backup.backup(self.root)
+                    dest = sd_backup.backup(self.root, boot)
                     GLib.idle_add(finished, 'SD backup verified',
                                   f'Saved in {dest}. Keep the original card.img and back up HostFS separately.', False)
             except Exception as exc:
@@ -231,6 +257,8 @@ class Settings(Gtk.Window):
 
     def values(self):
         cfg = {name:widget.get_active_id() for name,widget in self.inputs.items()}
+        cfg['usb'] = 'off' if self.no_usb.get_active() else 'on'
+        cfg['dns_address'] = self.address.get_text().strip()
         selected = self.rom.get_filename()
         if not selected:
             raise ValueError('Choose a readable ROM image.')
