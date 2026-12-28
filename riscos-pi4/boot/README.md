@@ -1,5 +1,34 @@
 # Pi4Emu boot files
 
+## Setting up HostFS boot
+
+**Start with SDFS. Run `SetupHost` once before choosing HostFS.** Downloading the SD image prepares the SDFS desktop. Selecting HostFS in the launcher does not copy that desktop. You can keep using SDFS and share files through HostFS without doing this setup.
+
+1. Choose **Boot from → SDFS** with the supplied RISC OS 5.31 ROM. Start Pi4Emu.
+2. Open **HostFS** on the RISC OS icon bar. For first-time setup, use an empty share. If it contains your files, keep them and use a fresh instance or a separate Windows extraction.
+3. On the **RISC OS desktop**, press **F12**, type the following command and press **Return**. Use the RISC OS command line inside the emulator.
+
+   ```text
+   Run SDFS::0.$.!Boot.Resources.Pi4Boot.SetupHost
+   ```
+
+4. Wait for **Done**. Copying `!Boot` and the standard desktop folders can take several minutes. Press **Return**, shut down RISC OS and close the emulator window.
+5. Reopen the launcher for the **same instance**. Select **Boot from → HostFS** and start it. On Linux and CM5, use **Save and start** even if the completion message mentions Pi4.exe.
+
+**Check the result.** Press **F12**, enter `Show Boot$Dir` and press **Return**. A path starting with `HostFS:` confirms that the shared desktop is in use. Press **Return** to go back to the desktop.
+
+**To switch back**, shut down and select **SDFS**. The two desktops do not synchronise. Keep the SD image because HostFS boot still uses it to start the drivers. Back up the HostFS folder separately from SD backups.
+
+### If setup stops
+
+- **HostFS already contains files.** If you previously completed setup in this instance, select HostFS and check `Boot$Dir`. If a copy was interrupted, preserve that folder and start with an empty share in a new instance.
+- **SetupHost is missing.** Older writable SD layers can lack the setup files. Keep your existing desktop and create a fresh one using the current release. On Linux or CM5, run `pi4emu-linux --instance "$HOME/Pi4Emu-HostFS"` in a Linux terminal with an unused folder name. Use that same command each time you reopen this instance.
+- **Looking for the files on the host?** The default Linux share is `~/.local/share/Pi4Emu/default/HostFS` unless you changed the data directory or instance. Windows uses `HostFS-531` in the extracted folder. The installed CM5 and Linux guide is `/usr/share/doc/pi4emu-linux-preview/README.md`.
+
+## Maintainer notes
+
+The remaining instructions are for preparing release images. Users of a packaged build can stop here.
+
 The normal SD and the optional HostFS desktop use the same layout. Keep
 HostFS, HostFSFiler, GVFill, HostNet and their backups together in
 `!Boot.Resources.Pi4Boot`. The PreDesk file `ZPi4Host` loads them via
@@ -57,24 +86,3 @@ Check `Show Boot$Dir`, `Show Choices$Write` and
 `Show FileSwitch$CurrentFilingSystem`. All three must agree on HostFS
 or SDFS. Check that the control bridge, HostFSFiler, GVFill and HostNet
 are available after each boot.
-
-## Setting up HostFS boot
-
-Start with a fresh extraction and select **SDFS** on the Machine page.
-The first boot needs the matching base card. Leave the shared folder
-empty for setup. At the RISC OS desktop press F12 and enter
-
-```text
-Run SDFS::0.$.!Boot.Resources.Pi4Boot.SetupHost
-```
-
-Wait for the completion message. The copy may take several minutes.
-Press Return, shut down RISC OS, close the display and choose **HostFS**
-in Pi4.exe. Save or start to remember the choice. Both profiles share
-HostFS-531. Their SD overlays, backups and settings stay separate.
-
-SetupHost copies the boot files and standard desktop folders once. It
-stops if it finds a conflicting destination. Changes on the two drives
-do not synchronise. Back up the shared folder separately. If setup is
-interrupted, preserve the partial folder and retry with an empty share.
-For the original desktop you can select SDFS at any time while stopped.
